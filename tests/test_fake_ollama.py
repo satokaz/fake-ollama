@@ -365,23 +365,52 @@ class TestCLI:
         out = capsys.readouterr().out
         assert "my-model" in out
 
+    def _make_tags_response(self, model_names):
+        """Ollama /api/tags 形式のレスポンスを返すモック HTTPResponse を生成する。"""
+        body = json.dumps({"models": [{"name": n} for n in model_names]}).encode()
+        mock_resp = mock.MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = body
+        return mock_resp
+
+    def _make_conn_mock(self, mock_resp):
+        """HTTPConnection モックを生成する。"""
+        mock_conn = mock.MagicMock()
+        mock_conn.getresponse.return_value = mock_resp
+        return mock_conn
+
     def test_cmd_list_success(self, capsys):
-        backend_resp = json.dumps({"data": [{"id": "gpt-4o"}, {"id": "gpt-4o-mini"}]}).encode()
-        with mock.patch.object(fo, "_backend_request", return_value=(200, backend_resp)):
+        mock_resp = self._make_tags_response(["gpt-4o", "gpt-4o-mini"])
+        mock_conn = self._make_conn_mock(mock_resp)
+        with mock.patch("http.client.HTTPConnection", return_value=mock_conn):
             fo.cmd_list()
         out = capsys.readouterr().out
         assert "gpt-4o" in out
         assert "gpt-4o-mini" in out
 
     def test_cmd_list_empty(self, capsys):
-        backend_resp = json.dumps({"data": []}).encode()
-        with mock.patch.object(fo, "_backend_request", return_value=(200, backend_resp)):
+        mock_resp = self._make_tags_response([])
+        mock_conn = self._make_conn_mock(mock_resp)
+        with mock.patch("http.client.HTTPConnection", return_value=mock_conn):
             fo.cmd_list()
         out = capsys.readouterr().out
         assert "no models" in out
 
-    def test_cmd_list_error_exits(self):
-        with mock.patch.object(fo, "_backend_request", return_value=(500, b"Internal Error")):
+    def test_cmd_list_server_not_running(self, capsys):
+        with mock.patch("http.client.HTTPConnection") as mock_cls:
+            mock_cls.return_value.request.side_effect = OSError("Connection refused")
+            with pytest.raises(SystemExit):
+                fo.cmd_list()
+        err = capsys.readouterr().err
+        assert "fake-ollama serve" in err
+
+    def test_cmd_list_error_exits(self, capsys):
+        body = json.dumps({"error": "Internal Error"}).encode()
+        mock_resp = mock.MagicMock()
+        mock_resp.status = 500
+        mock_resp.read.return_value = body
+        mock_conn = self._make_conn_mock(mock_resp)
+        with mock.patch("http.client.HTTPConnection", return_value=mock_conn):
             with pytest.raises(SystemExit):
                 fo.cmd_list()
 

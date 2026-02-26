@@ -767,18 +767,31 @@ def cmd_pull(model: str):
 
 
 def cmd_list():
-    """バックエンドのモデル一覧を表示する。"""
-    status, body = _backend_request("GET", "/models")
-    if status != 200:
+    """実行中の fake-ollama サーバーからモデル一覧を取得して表示する。"""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", OLLAMA_PORT, timeout=5)
+        conn.request("GET", "/api/tags")
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+    except OSError:
+        print(
+            "Error: could not connect to fake-ollama server,"
+            " run 'fake-ollama serve' to start it",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if resp.status != 200:
         try:
             msg = json.loads(body).get("error", body.decode(errors="replace"))
         except Exception:
             msg = body.decode(errors="replace")
-        print(f"Error: cannot reach backend ({msg})", file=sys.stderr)
-        print(f"  Is the backend running?  OPENAI_BASE_URL={OPENAI_BASE_URL}", file=sys.stderr)
+        print(f"Error: server returned {resp.status}: {msg}", file=sys.stderr)
         sys.exit(1)
+
     data = json.loads(body)
-    models = [m["id"] for m in data.get("data", [])]
+    models = [m["name"] for m in data.get("models", [])]
     if not models:
         print("(no models)")
         return
