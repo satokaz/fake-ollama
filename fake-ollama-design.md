@@ -16,34 +16,22 @@ Solaris 環境では Ollama が動作しないため、`ollama` コマンドの�
 Solaris マシン:
 
   install.sh
-    └─ fake-ollama.py を /usr/local/bin/ollama としてインストール
+    └─ fake-ollama.py を ~/.local/lib/vibe-local/ にコピー
 
   vibe-local.sh
-    ├─ ollama serve          ← fake-ollama が受け取る
+    ├─ python3 ~/.local/lib/vibe-local/fake-ollama.py serve  ← 直接起動
     └─ vibe-coder.py 起動   (OLLAMA_HOST=http://localhost:11434)
 
   vibe-coder.py ──── Ollama native API ────→ fake-ollama.py
                       (localhost:11434)             │
-                                           OPENAI_API_KEY
-                                           OPENAI_HOST / OPENAI_PORT
-                                                     │
-                                                     ↓
-                                           OpenAI 互換バックエンド
-                                           (例: LM Studio / vLLM)
-                                           http://localhost:4000/v1
-```
-
-## 環境変数
-
-| 変数 | デフォルト | 説明 |
-|---|---|---|
-| `OPENAI_API_KEY` | (必須) | バックエンドの API キー |
-| `OPENAI_HOST` | `http://localhost` | バックエンドホスト (プロトコル含む) |
-| `OPENAI_PORT` | `4000` | バックエンドポート |
-| `OLLAMA_HOST` | `localhost` | fake-ollama がバインドするホスト名 |
-| `OLLAMA_PORT` | `11434` | fake-ollama がリッスンするポート |
-
-バックエンドの base URL は `{OPENAI_HOST}:{OPENAI_PORT}/v1` として組み立てる。
+                                         スレッドプール (ThreadingMixIn)
+                                         コネクションプール (_ConnectionPool)
+                                         OPENAI_API_KEY
+                                         OPENAI_BASE_URL
+                                                   │
+                                                   ↓
+                                         OpenAI 互換バックエンド
+                                         (例: LM Studio / vLLM / LiteLLM)
 
 ## CLI インターフェース
 
@@ -57,7 +45,9 @@ ollama version 0.5.0
 
 ### `ollama serve`
 
-Pure Python の HTTP サーバー (`http.server.HTTPServer`) を起動し、`OLLAMA_HOST:OLLAMA_PORT` でリッスンする。
+Pure Python の HTTP サーバーを起動し、`OLLAMA_HOST:OLLAMA_PORT` でリッスンする。
+`ThreadingMixIn` によりマルチスレッド化され、複数リクエストを並行処理する。
+`daemon_threads=True` によりサーバーを Ctrl-C で即座に停止できる。
 
 ### `ollama pull <model>`
 
@@ -147,6 +137,13 @@ OpenAI では文字列 (JSON) のため `json.dumps()` で変換する。
 #### レスポンス変換 (ストリーミング)
 
 OpenAI SSE (`data: {...}\n\n`) を Ollama NDJSON (`{...}\n`) に変換して逐次返却する。
+レスポンスヘッダーは以下を付与する:
+
+| ヘッダー | 値 | 理由 |
+|---|---|---|
+| `Content-Type` | `application/x-ndjson` | NDJSON フォーマットを明示 |
+| `Cache-Control` | `no-cache` | 中間キャッシュによるバッファリング防止 |
+| `Connection` | `close` | ストリーム終端を EOF で通知 (`Transfer-Encoding: chunked` 未使用のため) |
 
 ```
 OpenAI SSE chunk:
@@ -227,7 +224,7 @@ Ollama native:
 
 ---
 
-### `GET /api/embed`
+### `POST /api/embed`
 
 **処理**: バックエンドの `POST /v1/embeddings` に変換 (RAG, Ollama ≥ 0.4 用)
 
@@ -271,6 +268,41 @@ Ollama native:
 
 ---
 
+### `DELETE /api/delete`
+
+**処理**: no-op。モデルの削除リクエストを受け取るが実際には何もしない
+
+**レスポンス**:
+```json
+{"status": "ok"}
+```
+
+未知のパスへの DELETE リクエストは 404 を返す。
+
+---
+
+## パフォーマンス設計
+
+### マルチスレッド化
+
+`ThreadingMixIn` + `daemon_threads = True` により、vibe-coder からの並行リクエストをブロックせずに処理する。
+
+### コネクションプール (`_ConnectionPool`)
+
+`http.client.HTTP(S)Connection` を最大 8 本保持するプール。
+`_backend_request` / `_backend_stream` の両方から利用される。
+
+- 必要時にプールに空きがなければ新規コネクションを作成する
+- `resp.will_close == False` の場合はコネクションをプールに返却、それ以外はクローズ
+- 接続失敗時は 1 回リトライ、それでも失敗したら 500 を返す
+- HTTPS バックエンドの場合は `HTTPSConnection` を自動選択
+
+### アクセスログ制御
+
+`LOG_LEVEL=WARNING` 以上でアクセスログを抱制、`INFO`以下では stderr に出力する。
+
+---
+
 ## ファイル構成
 
 | ファイル | 役割 |
@@ -282,12 +314,20 @@ Ollama native:
 
 ## install.sh でのインストール方法
 
+`fake-ollama.py` は `ollama` コマンドとして PATH に置かれるのではなく、
+`~/.local/lib/vibe-local/` にコピーされ、`vibe-local.sh` が直接 `python3` で起動する。
+
 ```bash
-# IS_SOLARIS=1 のとき
-INSTALL_DIR="$HOME/.local/bin"  # または /usr/local/bin (権限があれば)
-mkdir -p "$INSTALL_DIR"
-cp fake-ollama.py "$INSTALL_DIR/ollama"
-chmod +x "$INSTALL_DIR/ollama"
+# IS_SOLARIS=1 のとき install.sh が行う処理
+LIB_DIR="$HOME/.local/lib/vibe-local"
+mkdir -p "$LIB_DIR"
+cp fake-ollama.py "$LIB_DIR/"
+```
+
+手動で配置する場合:
+```bash
+mkdir -p ~/.local/lib/vibe-local
+cp fake-ollama.py ~/.local/lib/vibe-local/
 ```
 
 ## vibe-local.sh への変更点
@@ -295,8 +335,18 @@ chmod +x "$INSTALL_DIR/ollama"
 ```bash
 # 追加する環境変数 (ユーザが設定するもの)
 OPENAI_API_KEY="${OPENAI_API_KEY:-}"
-OPENAI_HOST="${OPENAI_HOST:-http://localhost}"
-OPENAI_PORT="${OPENAI_PORT:-4000}"
+OPENAI_BASE_URL="${OPENAI_BASE_URL:-http://localhost:4000}"
+
+# fake-ollama プロセス管理 (終了時に自動 kill)
+_FAKE_OLLAMA_PID=""
+
+_cleanup_fake_ollama() {
+    if [ -n "$_FAKE_OLLAMA_PID" ] && kill -0 "$_FAKE_OLLAMA_PID" 2>/dev/null; then
+        kill "$_FAKE_OLLAMA_PID" 2>/dev/null || true
+    fi
+}
+
+trap '_cleanup_fake_ollama' EXIT INT TERM
 
 # ensure_ollama() 内に追加
 if [ "$IS_SOLARIS" = "1" ]; then
@@ -305,11 +355,15 @@ if [ "$IS_SOLARIS" = "1" ]; then
 fi
 ```
 
+`ensure_fake_ollama()` は Python プロセス起動直後に `_FAKE_OLLAMA_PID=$!` で PID を保存する。
+`trap` により vibe-local の正常終了・Ctrl-C・SIGTERM のいずれでも fake-ollama が自動停止する。
+vibe-local 起動前から fake-ollama が既に動作していた場合 (`curl` で起動確認済み) は PID を保存しないため、外部プロセスは kill されない。
+
 ## セキュリティ考慮事項
 
 - `OPENAI_API_KEY` のログ出力禁止 (起動メッセージでは末尾4文字のみ表示)
-- バインドは `127.0.0.1` のみ (外部からのアクセス不可)
-- バックエンド URL は `OPENAI_HOST` + `OPENAI_PORT` の組み合わせのみ (任意 URL 指定不可)
+- バインドは `OLLAMA_HOST` のみ、デフォルトは `127.0.0.1` (外部からのアクセス不可)
+- バックエンド URL は `OPENAI_BASE_URL` のみ。設定ファイル経由で設定すること (任意 URL のインジェクション不可)
 
 ## 既存スクリプトからの変更点
 

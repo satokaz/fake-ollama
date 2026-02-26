@@ -18,19 +18,26 @@ Environment Variables:
     OLLAMA_HOST          Bind host for this server (default: localhost)
     OLLAMA_PORT          Bind port for this server (default: 11434)
     LOG_LEVEL            Logging level (DEBUG/INFO/WARNING/ERROR; default: INFO)
+
+Performance notes:
+    - HTTP server is multi-threaded (ThreadingMixIn, daemon_threads=True)
+    - Backend connections are pooled (_ConnectionPool, up to 8 keep-alive connections)
+    - Failed connections are retried once before returning 500
+    - Access log is suppressed when LOG_LEVEL >= WARNING
 """
 
-import http.server
+import http.client
 import json
 import logging
 import os
+import queue
+import socket
 import sys
 import time
-import threading
-import traceback
-import urllib.request
-import urllib.error
+import uuid
+import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
 
 # ─────────────────────────────────────────────
 # 定数
@@ -78,56 +85,148 @@ OLLAMA_PORT = int(os.environ.get("OLLAMA_PORT", "11434"))
 BACKEND_BASE = f"{OPENAI_BASE_URL}/v1"
 
 # ─────────────────────────────────────────────
+# バックエンド接続プール
+# ─────────────────────────────────────────────
+
+_parsed_backend      = urllib.parse.urlparse(BACKEND_BASE)
+_BACKEND_SCHEME      = _parsed_backend.scheme
+_BACKEND_HOST        = _parsed_backend.hostname or "localhost"
+_BACKEND_PORT        = _parsed_backend.port or (443 if _parsed_backend.scheme == "https" else 80)
+_BACKEND_HTTP_PREFIX = _parsed_backend.path.rstrip("/")   # e.g., "/v1"
+
+_POOL_SIZE = 8
+
+
+class _ConnectionPool:
+    """スレッドセーフな HTTP(S) コネクションプール。"""
+
+    def __init__(self, size: int = _POOL_SIZE):
+        self._q: queue.Queue = queue.Queue(maxsize=size)
+
+    def _make(self) -> http.client.HTTPConnection:
+        if _BACKEND_SCHEME == "https":
+            return http.client.HTTPSConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=300)
+        return http.client.HTTPConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=300)
+
+    @staticmethod
+    def _is_alive(conn: http.client.HTTPConnection) -> bool:
+        """プールから取り出したコネクションがまだ使えるか確認する。
+        非ブロッキング recv + MSG_PEEK で FIN/RST を検出し、
+        ブロックする場合（データなし＝生存）は True を返す。
+        setblocking の復元は finally で保証する。
+        """
+        if conn.sock is None:
+            return False
+        try:
+            conn.sock.setblocking(False)
+            try:
+                data = conn.sock.recv(1, socket.MSG_PEEK)
+                return data != b""   # b"" = サーバーが FIN を送信済み
+            except BlockingIOError:
+                return True           # ブロック = データなし = まだ生きている
+            finally:
+                conn.sock.setblocking(True)
+        except OSError:
+            return False
+
+    def acquire(self) -> http.client.HTTPConnection:
+        while True:
+            try:
+                conn = self._q.get_nowait()
+            except queue.Empty:
+                return self._make()
+            if _ConnectionPool._is_alive(conn):
+                return conn
+            conn.close()
+
+    def release(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            self._q.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+
+
+_conn_pool = _ConnectionPool()
+
+# ─────────────────────────────────────────────
 # ヘルパー関数
 # ─────────────────────────────────────────────
 
 def _backend_request(method: str, path: str, body: dict | None = None) -> tuple[int, bytes]:
-    """バックエンドへ HTTP リクエストを送り (status, body_bytes) を返す。"""
-    url = f"{BACKEND_BASE}{path}"
+    """バックエンドへ HTTP リクエストを送り (status, body_bytes) を返す。コネクションはプール経由で再利用。"""
+    http_path = _BACKEND_HTTP_PREFIX + path
     data = json.dumps(body).encode() if body is not None else None
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {OPENAI_API_KEY}",
     }
-    
-    logger.debug(f"Backend request: {method} {url}")
-    
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+
+    logger.debug(f"Backend request: {method} {http_path}")
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn = _conn_pool.acquire()
+        try:
+            conn.request(method, http_path, body=data, headers=headers)
+            resp = conn.getresponse()
             status = resp.status
             body_bytes = resp.read()
             logger.debug(f"Backend response: {status} ({len(body_bytes)} bytes)")
+            if not resp.will_close:
+                _conn_pool.release(conn)
+            else:
+                conn.close()
             return status, body_bytes
-    except urllib.error.HTTPError as e:
-        status = e.code
-        body_bytes = e.read()
-        logger.warning(f"Backend error: {method} {path} -> {status}")
-        return status, body_bytes
-    except Exception as e:
-        logger.error(f"Backend connection failed: {e}", exc_info=logger.level <= logging.DEBUG)
-        raise
-    except Exception as e:
-        err = json.dumps({"error": str(e)}).encode()
-        return 500, err
+        except (http.client.HTTPException, OSError) as e:
+            conn.close()
+            last_err = e
+            logger.debug(f"Backend request attempt {attempt + 1} failed: {e}")
+            if attempt == 0:
+                continue
+            break
+
+    logger.error(f"Backend connection failed: {last_err}")
+    return 500, json.dumps({"error": str(last_err)}).encode()
 
 
-def _backend_stream(method: str, path: str, body: dict) -> urllib.request.Request:
-    """ストリーミング用: urllib オブジェクトを返す (Context Manager)。"""
-    url = f"{BACKEND_BASE}{path}"
+def _backend_stream(
+    method: str, path: str, body: dict
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """
+    コネクションプールからコネクションを取得しリクエストを送信、(conn, response) を返す。
+    呼び出し元はレスポンス読了後に conn を _conn_pool.release() するか、
+    エラー時は conn.close() する責任を持つ。接続失敗時は OSError を送出する。
+    """
+    http_path = _BACKEND_HTTP_PREFIX + path
     data = json.dumps(body).encode()
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {OPENAI_API_KEY}",
     }
-    return urllib.request.Request(url, data=data, headers=headers, method=method)
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn = _conn_pool.acquire()
+        try:
+            conn.request(method, http_path, body=data, headers=headers)
+            resp = conn.getresponse()
+            return conn, resp
+        except (http.client.HTTPException, OSError) as e:
+            conn.close()
+            last_err = e
+            if attempt == 0:
+                continue
+            break
+
+    raise OSError(f"Backend connection failed: {last_err}") from last_err
 
 
-def _openai_messages_to_ollama(messages: list) -> list:
+def _ollama_messages_to_openai(messages: list) -> list:
     """
-    OpenAI 形式→ Ollama native への変換 (引き数の方向反転)。
-    実際にはvibe-coder が Ollama native で送ってくるので、
-    ここでは Ollama native → OpenAI の変換を行う。
+    Ollama native メッセージリスト → OpenAI messages 形式に変換する。
+    - assistant.tool_calls の arguments を dict → JSON 文字列に変換
+    - images フィールドを content 配列（image_url）に変換
+    - tool_calls に id / type が欠けている場合は補完
     """
     # Pass 1: tool_call_id から ID マッピングを構築
     # vibe-coder が履歴で送る assistant.tool_calls には id が含まれないが、
@@ -174,12 +273,10 @@ def _openai_messages_to_ollama(messages: list) -> list:
                             tool_id_idx += 1
                         else:
                             # フォールバック: 新しい ID を生成
-                            import uuid
                             tc2["id"] = f"call_{uuid.uuid4().hex[:8]}"
                             logger.debug(f"Generated tool_call ID: {tc2['id']} for function: {fn.get('name')}")
                     else:
                         # フォールバック: 新しい ID を生成
-                        import uuid
                         tc2["id"] = f"call_{uuid.uuid4().hex[:8]}"
                         logger.debug(f"Generated tool_call ID: {tc2['id']} for function: {fn.get('name')}")
                 else:
@@ -209,7 +306,7 @@ def _openai_messages_to_ollama(messages: list) -> list:
 def _ollama_payload_to_openai(ollama_body: dict) -> dict:
     """Ollama native /api/chat ペイロード → OpenAI /v1/chat/completions ペイロード変換。"""
     options = ollama_body.get("options", {})
-    messages = _openai_messages_to_ollama(ollama_body.get("messages", []))
+    messages = _ollama_messages_to_openai(ollama_body.get("messages", []))
 
     openai_body: dict = {
         "model":    ollama_body["model"],
@@ -228,73 +325,6 @@ def _ollama_payload_to_openai(ollama_body: dict) -> dict:
         openai_body["tools"] = ollama_body["tools"]
 
     return openai_body
-
-
-def _openai_chunk_to_ollama_ndjson(chunk_data: dict, usage_acc: dict) -> bytes | None:
-    """
-    OpenAI SSE の1チャンク → Ollama NDJSON の1行。
-    usage_acc は累計トークン数 (done 行出力のため) を蓄積する dict。
-    None を返した場合は skip。
-    """
-    choices = chunk_data.get("choices", [])
-    if not choices:
-        # usage only chunk など
-        u = chunk_data.get("usage")
-        if u:
-            usage_acc["prompt"] = u.get("prompt_tokens", 0)
-            usage_acc["completion"] = u.get("completion_tokens", 0)
-        return None
-
-    choice = choices[0]
-    delta = choice.get("delta", {})
-    finish = choice.get("finish_reason")
-
-    msg: dict = {"role": delta.get("role", "assistant")}
-
-    content = delta.get("content")
-    if content:
-        msg["content"] = content
-    else:
-        msg["content"] = ""
-
-    # tool_calls
-    if delta.get("tool_calls"):
-        tcs = []
-        for tc in delta["tool_calls"]:
-            fn = dict(tc.get("function", {}))
-            args = fn.get("arguments", "")
-            # arguments が文字列の場合 JSON parse → dict
-            if isinstance(args, str) and args:
-                try:
-                    fn["arguments"] = json.loads(args)
-                except json.JSONDecodeError:
-                    # ストリーミング中の断片は蓄積が必要 — 後述の _StreamingMerger で処理
-                    fn["arguments"] = args
-            tc2 = {"function": fn}
-            # id と type を保持（vibe-coder が履歴保存時に必要）
-            if "id" in tc:
-                tc2["id"] = tc["id"]
-            if "type" in tc:
-                tc2["type"] = tc["type"]
-            tcs.append(tc2)
-        msg["tool_calls"] = tcs
-        msg.pop("content", None)
-
-    done = finish is not None
-
-    if done:
-        usage_acc["prompt"]     = chunk_data.get("usage", {}).get("prompt_tokens", 0)
-        usage_acc["completion"] = chunk_data.get("usage", {}).get("completion_tokens", 0)
-
-    ollama_chunk = {
-        "message": msg,
-        "done":    done,
-    }
-    if done:
-        ollama_chunk["prompt_eval_count"] = usage_acc.get("prompt", 0)
-        ollama_chunk["eval_count"]        = usage_acc.get("completion", 0)
-
-    return (json.dumps(ollama_chunk) + "\n").encode()
 
 
 def _openai_response_to_ollama(openai_resp: dict) -> dict:
@@ -430,9 +460,10 @@ class _ToolCallMerger:
 class OllamaProxyHandler(BaseHTTPRequestHandler):
     """Ollama native API をエミュレートし OpenAI API へプロキシする。"""
 
-    # アクセスログを標準エラーに出力 (verbose すぎる場合は None にすると抑制)
+    # アクセスログを標準エラーに出力 (LOG_LEVEL=WARNING 以上では抑制)
     def log_message(self, fmt, *args):
-        print(f"[fake-ollama] {self.address_string()} - {fmt % args}", file=sys.stderr)
+        if logger.level <= logging.INFO:
+            print(f"[fake-ollama] {self.address_string()} - {fmt % args}", file=sys.stderr)
 
     def _send_json(self, status: int, body: dict):
         data = json.dumps(body).encode()
@@ -447,7 +478,12 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         if length == 0:
             return {}
         raw = self.rfile.read(length)
-        return json.loads(raw) if raw else {}
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
 
     # ── GET /api/version ──────────────────────────────────────────────
     def _handle_version(self):
@@ -490,26 +526,29 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                     content_preview = str(msg.get("content", ""))[:50]
                     logger.debug(f"  msg[{i}]: role={role}, content={content_preview}...")
 
-        req = _backend_stream("POST", "/chat/completions", openai_body)
+        try:
+            conn, resp = _backend_stream("POST", "/chat/completions", openai_body)
+        except OSError as e:
+            self._send_json(500, {"error": str(e)})
+            return
 
         if streaming:
-            self._handle_chat_stream(req)
+            self._handle_chat_stream(conn, resp)
         else:
-            self._handle_chat_nostream(req)
+            self._handle_chat_nostream(conn, resp)
 
-    def _handle_chat_stream(self, req):
+    def _handle_chat_stream(self, conn, resp):
         """OpenAI SSE を受け取り Ollama NDJSON にして送出する。"""
-        try:
-            resp = urllib.request.urlopen(req, timeout=300)
-        except urllib.error.HTTPError as e:
-            self._send_json(e.code, {"error": e.read().decode(errors="replace")})
-            return
-        except Exception as e:
-            self._send_json(500, {"error": str(e)})
+        if resp.status != 200:
+            body = resp.read()
+            conn.close()
+            self._send_json(resp.status, {"error": body.decode(errors="replace")})
             return
 
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         merger = _ToolCallMerger()
@@ -551,17 +590,33 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            # レスポンス読了後、コネクションをプールに戻す
+            try:
+                resp.read()  # 残りデータをドレイン
+                if not resp.will_close:
+                    _conn_pool.release(conn)
+                else:
+                    conn.close()
+            except Exception:
+                conn.close()
 
-    def _handle_chat_nostream(self, req):
+    def _handle_chat_nostream(self, conn, resp):
+        status = resp.status
         try:
-            resp = urllib.request.urlopen(req, timeout=300)
-            status = resp.status
             body = resp.read()
-        except urllib.error.HTTPError as e:
-            self._send_json(e.code, {"error": e.read().decode(errors="replace")})
-            return
         except Exception as e:
+            conn.close()
             self._send_json(500, {"error": str(e)})
+            return
+
+        if not resp.will_close:
+            _conn_pool.release(conn)
+        else:
+            conn.close()
+
+        if status != 200:
+            self._send_json(status, {"error": body.decode(errors="replace")})
             return
 
         openai_resp = json.loads(body)
@@ -589,7 +644,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.wfile.flush()
 
-    # ── GET /api/embed ────────────────────────────────────────────────
+    # ── POST /api/embed ───────────────────────────────────────────────
     def _handle_embed(self):
         body = self._read_body()
         openai_body = {"model": body["model"], "input": body.get("input", "")}
@@ -624,8 +679,6 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             self._handle_version()
         elif path == "/api/tags":
             self._handle_tags()
-        elif path == "/api/embed":
-            self._handle_embed()
         else:
             logger.warning(f"Unknown GET endpoint: {path}")
             self._send_json(404, {"error": f"unknown endpoint: {path}"})
@@ -648,7 +701,11 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"unknown endpoint: {path}"})
 
     def do_DELETE(self):
-        self._send_json(200, {"status": "ok"})
+        path = self.path.split("?", 1)[0]
+        if path == "/api/delete":
+            self._send_json(200, {"status": "ok"})
+        else:
+            self._send_json(404, {"error": f"unknown path: {path}"})
 
 
 # ─────────────────────────────────────────────
@@ -661,11 +718,11 @@ def cmd_version():
 
 def cmd_serve(log_level: str | None = None):
     """Ollama API サーバーを起動"""
-    global logger
-    
-    # ログレベルを更新
+    # ログレベルを更新（グローバル再代入を避け、既存ロガーを直接変更してスレッド安全にする）
     if log_level:
-        logger = _setup_logging(log_level)
+        logging.getLogger("fake_ollama").setLevel(
+            getattr(logging, log_level.upper(), logging.INFO)
+        )
     
     if not OPENAI_API_KEY:
         print("⚠️  警告: OPENAI_API_KEY が設定されていません。", file=sys.stderr)
@@ -679,7 +736,10 @@ def cmd_serve(log_level: str | None = None):
     logger.info(f"Starting server on {OLLAMA_HOST}:{OLLAMA_PORT}")
     logger.info(f"Log level: {logger.level} ({logging.getLevelName(logger.level)})")
 
-    server = HTTPServer((OLLAMA_HOST, OLLAMA_PORT), OllamaProxyHandler)
+    class _ThreadedServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+
+    server = _ThreadedServer((OLLAMA_HOST, OLLAMA_PORT), OllamaProxyHandler)
     try:
         logger.info("Server started")
         server.serve_forever()
@@ -710,7 +770,12 @@ def cmd_list():
     """バックエンドのモデル一覧を表示する。"""
     status, body = _backend_request("GET", "/models")
     if status != 200:
-        print(f"Error: {body.decode(errors='replace')}", file=sys.stderr)
+        try:
+            msg = json.loads(body).get("error", body.decode(errors="replace"))
+        except Exception:
+            msg = body.decode(errors="replace")
+        print(f"Error: cannot reach backend ({msg})", file=sys.stderr)
+        print(f"  Is the backend running?  OPENAI_BASE_URL={OPENAI_BASE_URL}", file=sys.stderr)
         sys.exit(1)
     data = json.loads(body)
     models = [m["id"] for m in data.get("data", [])]

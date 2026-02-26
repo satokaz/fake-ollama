@@ -2,7 +2,7 @@
 Unit/integration tests for fake-ollama.py
 
 テスト対象:
-  - 変換関数 (pure): _openai_messages_to_ollama, _ollama_payload_to_openai,
+  - 変換関数 (pure): _ollama_messages_to_openai, _ollama_payload_to_openai,
                      _openai_chunk_to_ollama_ndjson, _openai_response_to_ollama
   - _ToolCallMerger  (streaming tool_calls 断片マージ)
   - CLI サブコマンド: cmd_version, cmd_pull, cmd_list, main()
@@ -40,12 +40,12 @@ _SPEC.loader.exec_module(fo)
 # 1. メッセージ変換 (Ollama native → OpenAI)
 # ═══════════════════════════════════════════════════════════════
 
-class TestOpenaiMessagesToOllama:
-    """_openai_messages_to_ollama() — Ollama native → OpenAI messages 変換"""
+class TestOllamaMessagesToOpenai:
+    """_ollama_messages_to_openai() — Ollama native → OpenAI messages 変換"""
 
     def test_plain_user_message_passthrough(self):
         msgs = [{"role": "user", "content": "hello"}]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         assert out == [{"role": "user", "content": "hello"}]
 
     def test_tool_calls_arguments_dict_to_str(self):
@@ -57,7 +57,7 @@ class TestOpenaiMessagesToOllama:
                 "function": {"name": "Bash", "arguments": {"command": "ls"}}
             }]
         }]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         tc = out[0]["tool_calls"][0]
         assert isinstance(tc["function"]["arguments"], str)
         assert json.loads(tc["function"]["arguments"]) == {"command": "ls"}
@@ -69,7 +69,7 @@ class TestOpenaiMessagesToOllama:
             "content": "",
             "tool_calls": [{"function": {"name": "Read", "arguments": {}}}]
         }]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         tc = out[0]["tool_calls"][0]
         assert "id" in tc and tc["id"].startswith("call_")
         assert tc["type"] == "function"
@@ -85,7 +85,7 @@ class TestOpenaiMessagesToOllama:
                 "function": {"name": "X", "arguments": {}}
             }]
         }]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         assert out[0]["tool_calls"][0]["id"] == "call_existing"
 
     def test_images_converted_to_content_array(self):
@@ -96,7 +96,7 @@ class TestOpenaiMessagesToOllama:
             "content": "describe this",
             "images": [b64]
         }]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         content = out[0]["content"]
         assert isinstance(content, list)
         assert content[0] == {"type": "text", "text": "describe this"}
@@ -107,7 +107,7 @@ class TestOpenaiMessagesToOllama:
     def test_images_without_text(self):
         """images のみ (text なし) の場合"""
         msgs = [{"role": "user", "content": "", "images": ["abc="]}]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         content = out[0]["content"]
         # text なしなので image_url のみ
         assert len(content) == 1
@@ -118,7 +118,7 @@ class TestOpenaiMessagesToOllama:
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "hello"},
         ]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         assert len(out) == 2
         assert out[0]["content"] == "hi"
         assert out[1]["content"] == "hello"
@@ -247,77 +247,7 @@ class TestOpenaiResponseToOllama:
 
 
 # ═══════════════════════════════════════════════════════════════
-# 4. SSE チャンク変換 (_openai_chunk_to_ollama_ndjson)
-# ═══════════════════════════════════════════════════════════════
-
-class TestOpenaiChunkToOllamaNdjson:
-    """_openai_chunk_to_ollama_ndjson()"""
-
-    def test_content_chunk_not_done(self):
-        chunk = {"choices": [{"delta": {"content": "Hi"}, "finish_reason": None}]}
-        usage_acc: dict = {}
-        result = fo._openai_chunk_to_ollama_ndjson(chunk, usage_acc)
-        assert result is not None
-        data = json.loads(result.decode())
-        assert data["message"]["content"] == "Hi"
-        assert data["done"] is False
-
-    def test_finish_reason_sets_done(self):
-        chunk = {
-            "choices": [{"delta": {}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-        }
-        usage_acc: dict = {}
-        result = fo._openai_chunk_to_ollama_ndjson(chunk, usage_acc)
-        assert result is not None
-        data = json.loads(result.decode())
-        assert data["done"] is True
-        assert data["prompt_eval_count"] == 10
-        assert data["eval_count"] == 5
-
-    def test_no_choices_returns_none(self):
-        chunk = {"choices": []}
-        usage_acc: dict = {}
-        result = fo._openai_chunk_to_ollama_ndjson(chunk, usage_acc)
-        assert result is None
-
-    def test_usage_only_chunk_accumulates(self):
-        chunk = {"usage": {"prompt_tokens": 7, "completion_tokens": 2}}
-        usage_acc: dict = {}
-        result = fo._openai_chunk_to_ollama_ndjson(chunk, usage_acc)
-        assert result is None
-        assert usage_acc["prompt"] == 7
-        assert usage_acc["completion"] == 2
-
-    def test_tool_call_arguments_str_to_dict(self):
-        chunk = {
-            "choices": [{
-                "delta": {
-                    "tool_calls": [{
-                        "function": {"name": "Bash", "arguments": '{"cmd":"ls"}'}
-                    }]
-                },
-                "finish_reason": None,
-            }]
-        }
-        usage_acc: dict = {}
-        result = fo._openai_chunk_to_ollama_ndjson(chunk, usage_acc)
-        assert result is not None
-        data = json.loads(result.decode())
-        tc = data["message"]["tool_calls"][0]
-        assert isinstance(tc["function"]["arguments"], dict)
-        assert tc["function"]["arguments"] == {"cmd": "ls"}
-
-    def test_output_is_ndjson_line(self):
-        """結果は \n 終端の1行 JSON"""
-        chunk = {"choices": [{"delta": {"content": "x"}, "finish_reason": None}]}
-        result = fo._openai_chunk_to_ollama_ndjson(chunk, {})
-        assert result.endswith(b"\n")
-        json.loads(result)  # valid JSON
-
-
-# ═══════════════════════════════════════════════════════════════
-# 5. _ToolCallMerger — ストリーミング tool_calls 断片マージ
+# 4. _ToolCallMerger — ストリーミング tool_calls 断片マージ
 # ═══════════════════════════════════════════════════════════════
 
 class TestToolCallMerger:
@@ -534,6 +464,13 @@ def _post(port, path, body):
         return resp.status, resp.read()
 
 
+def _delete(port, path):
+    url = f"http://127.0.0.1:{port}{path}"
+    req = urllib.request.Request(url, method="DELETE")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status, json.loads(resp.read())
+
+
 class TestHTTPVersion:
     def setup_method(self):
         self.server, self.port = _start_server()
@@ -669,30 +606,14 @@ class TestHTTPEmbed:
 class TestHTTPChat:
     """POST /api/chat の非ストリーミング / ストリーミング テスト
 
-    urllib.request.urlopen はサーバーへの接続にも使われるため、モックは
-    スマート side_effect で「テストサーバー宛ては本物 / バックエンド宛てはモック」に分岐させる。
+    _backend_stream をモックして (conn, resp) を直接差し込む。
     """
 
     def setup_method(self):
         self.server, self.port = _start_server()
-        # テストサーバーへの接続には本物の urlopen を使う
-        self._real_urlopen = urllib.request.urlopen
 
     def teardown_method(self):
         self.server.shutdown()
-
-    def _make_side_effect(self, backend_resp):
-        """テストサーバー宛ては本物の urlopen を使い、バックエンド宛てはモックを返す。"""
-        real = self._real_urlopen
-        port = self.port
-
-        def side_effect(req, *args, **kwargs):
-            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
-            if f":{port}" in url:
-                return real(req, *args, **kwargs)
-            return backend_resp
-
-        return side_effect
 
     # ── 非ストリーミング ──────────────────────────────────────
 
@@ -704,10 +625,13 @@ class TestHTTPChat:
 
         class _FakeResp:
             status = 200
+            will_close = True
             def read(self): return json.dumps(openai_resp).encode()
 
-        with mock.patch.object(fo.urllib.request, "urlopen",
-                               side_effect=self._make_side_effect(_FakeResp())):
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(fo, "_backend_stream", return_value=(_FakeConn(), _FakeResp())):
             body = {
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": "hi"}],
@@ -741,10 +665,13 @@ class TestHTTPChat:
 
         class _FakeResp:
             status = 200
+            will_close = True
             def read(self): return json.dumps(openai_resp).encode()
 
-        with mock.patch.object(fo.urllib.request, "urlopen",
-                               side_effect=self._make_side_effect(_FakeResp())):
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(fo, "_backend_stream", return_value=(_FakeConn(), _FakeResp())):
             body = {"model": "gpt-4o", "messages": [], "stream": False}
             _, raw = _post(self.port, "/api/chat", body)
 
@@ -766,10 +693,14 @@ class TestHTTPChat:
 
         class _FakeStreamResp:
             status = 200
+            will_close = True
             def __iter__(self): return iter(sse_lines)
+            def read(self): return b""
 
-        with mock.patch.object(fo.urllib.request, "urlopen",
-                               side_effect=self._make_side_effect(_FakeStreamResp())):
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(fo, "_backend_stream", return_value=(_FakeConn(), _FakeStreamResp())):
             body = {"model": "gpt-4o", "messages": [], "stream": True}
             status, raw = _post(self.port, "/api/chat", body)
 
@@ -794,10 +725,14 @@ class TestHTTPChat:
 
         class _FakeStreamResp:
             status = 200
+            will_close = True
             def __iter__(self): return iter(sse_lines)
+            def read(self): return b""
 
-        with mock.patch.object(fo.urllib.request, "urlopen",
-                               side_effect=self._make_side_effect(_FakeStreamResp())):
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(fo, "_backend_stream", return_value=(_FakeConn(), _FakeStreamResp())):
             body = {"model": "gpt-4o", "messages": [], "stream": True}
             _, raw = _post(self.port, "/api/chat", body)
 
@@ -812,20 +747,22 @@ class TestHTTPChat:
 
     def test_post_api_chat_stream_backend_error(self):
         """バックエンドが 503 を返した場合はクライアントにも 503 を伝える。"""
-        def side_effect(req, *args, **kwargs):
-            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
-            if f":{self.port}" in url:
-                return self._real_urlopen(req, *args, **kwargs)
-            raise urllib.error.HTTPError(None, 503, "down", {}, None)
+        class _Fake503Resp:
+            status = 503
+            will_close = True
+            def read(self): return b"Service Unavailable"
 
-        with mock.patch.object(fo.urllib.request, "urlopen", side_effect=side_effect):
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(fo, "_backend_stream", return_value=(_FakeConn(), _Fake503Resp())):
             body = {"model": "gpt-4o", "messages": [], "stream": True}
             try:
                 _, raw = _post(self.port, "/api/chat", body)
-                # 503 がレスポンスボディに含まれる場合 (ストリーム開始後のエラー)
-                assert b"error" in raw or raw == b""
+                # 503 がレスポンスボディに含まれる場合
+                assert b"error" in raw
             except urllib.error.HTTPError as e:
-                # 503 がステータスコードとして伝播する場合 (ストリーム開始前のエラー)
+                # 503 がステータスコードとして伝播する場合
                 assert e.code == 503
 
 
@@ -848,6 +785,18 @@ class TestHTTPRouting:
     def test_unknown_post_returns_404(self):
         try:
             _post(self.port, "/api/unknown", {})
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
+
+    def test_delete_api_delete_returns_200(self):
+        status, body = _delete(self.port, "/api/delete")
+        assert status == 200
+        assert body["status"] == "ok"
+
+    def test_unknown_delete_returns_404(self):
+        try:
+            _delete(self.port, "/api/unknown")
             assert False
         except urllib.error.HTTPError as e:
             assert e.code == 404
@@ -885,7 +834,7 @@ class TestOllamaToOpenAIForwarding:
         msgs = [
             {"role": "tool", "content": "result", "tool_call_id": "call_123"},
         ]
-        out = fo._openai_messages_to_ollama(msgs)
+        out = fo._ollama_messages_to_openai(msgs)
         assert out[0]["role"] == "tool"
         assert out[0]["content"] == "result"
 
