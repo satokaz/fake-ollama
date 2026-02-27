@@ -1312,6 +1312,35 @@ class TestConnectionTimeout:
         fake_conn.close.assert_called_once()
         assert pool._q.empty()
 
+    def test_pool_size_default(self):
+        """_POOL_SIZE のデフォルト値は 8"""
+        assert fo._POOL_SIZE == 8
+
+    def test_pool_size_and_max_threads_always_equal(self):
+        """_MAX_THREADS は常に _POOL_SIZE と等しい（1ノブ設計）"""
+        assert fo._MAX_THREADS == fo._POOL_SIZE
+
+    def test_pool_size_env_var(self):
+        """POOL_SIZE 環境変数で _POOL_SIZE を変更すると _MAX_THREADS も追従する"""
+        import importlib
+        import os
+        orig = os.environ.get("POOL_SIZE")
+        try:
+            os.environ["POOL_SIZE"] = "4"
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "fo_tmp", fo.__file__
+            )
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            assert mod._POOL_SIZE == 4
+            assert mod._MAX_THREADS == 4
+        finally:
+            if orig is None:
+                os.environ.pop("POOL_SIZE", None)
+            else:
+                os.environ["POOL_SIZE"] = orig
+
 
 # ═══════════════════════════════════════════════════════════════
 # 9b. ペイロード変換 → バックエンドへの forwarding 検証

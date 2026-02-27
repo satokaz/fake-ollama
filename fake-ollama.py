@@ -18,6 +18,9 @@ Environment Variables:
     OLLAMA_HOST          Bind host for this server (default: localhost)
     OLLAMA_PORT          Bind port for this server (default: 11434)
     LOG_LEVEL            Logging level (DEBUG/INFO/WARNING/ERROR; default: INFO)
+    POOL_SIZE            Backend connection pool size = max concurrent threads (default: 8)
+                         _MAX_THREADS is always derived from this value, so one variable
+                         controls both limits consistently.
 
 Concurrency model / 想定 QPS:
     クライアントは vibe-coder.py のみ。シングルユーザー開発ツール。
@@ -35,10 +38,10 @@ Concurrency model / 想定 QPS:
       SubAgent 4 × 各 2 接続 : 8
       合計上限               : 8 concurrent requests
 
-    ハードリミット: _MAX_THREADS = _POOL_SIZE = 8  (セマフォ強制; 超過時は即 503 を返す)
-
-    この値は最悪ケースに一致するため余裕はない。
-    SubAgent 数を増やす場合は _MAX_THREADS / _POOL_SIZE も追従させること。
+    ハードリミット: _MAX_THREADS = _POOL_SIZE  (セマフォ強制; 超過時は即 503 を返す)
+    デフォルト値 8 は最悪ケースに一致するため余裕はない。
+    SubAgent 数を増やす場合は環境変数 POOL_SIZE で調整すること。
+    _MAX_THREADS は常に _POOL_SIZE から派生するため、1 つのノブで整合性が保たれる。
 
     GIL と並行性:
       - ThreadingMixIn + GIL = 真の CPU 並列はないが、I/O 待ち中は GIL が解放されるため
@@ -135,7 +138,9 @@ _BACKEND_HOST        = _parsed_backend.hostname or "localhost"
 _BACKEND_PORT        = _parsed_backend.port or (443 if _parsed_backend.scheme == "https" else 80)
 _BACKEND_HTTP_PREFIX = _parsed_backend.path.rstrip("/")   # e.g., "/v1"
 
-_POOL_SIZE = 8
+# コネクションプールサイズ兼スレッド上限。環境変数 POOL_SIZE で調整可能。
+# _MAX_THREADS は常にここから派生させる（1ノブ設計 = 整合性保証）。
+_POOL_SIZE: int = int(os.environ.get("POOL_SIZE", "8"))
 
 # バックエンド接続タイムアウト
 # connect + 非ストリーミング reads (モデル一覧・tokenize等) は短く失敗を速くする。
@@ -143,9 +148,9 @@ _POOL_SIZE = 8
 _CONNECT_TIMEOUT: int = 10    # TCP connect 失敗検出 (秒)
 _STREAM_TIMEOUT: int  = 120   # SSE per-recv タイムアウト (秒)
 
-# スレッド上限 = コネクションプールサイズと揃える。
-# ピーク 4 の 2倍超を許容するが、コネクションプールが上限なのでそれ以上のスレッドはバックエンド接続でブロックするだけで自己破湯になる。
-_MAX_THREADS = _POOL_SIZE
+# スレッド上限 = コネクションプールサイズと常に一致させる。
+# _POOL_SIZE から派生させることで、POOL_SIZE 環境変数 1 つで両者が整合する。
+_MAX_THREADS: int = _POOL_SIZE
 
 # サーバー受入前に上限を越えた接続を拒否するセマフォ。
 _thread_semaphore = threading.Semaphore(_MAX_THREADS)
