@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import queue
+import re
 import select
 import socket
 import sys
@@ -152,6 +153,63 @@ _tokenize_backend_unsupported: bool = False
 # ─────────────────────────────────────────────
 # ヘルパー関数
 # ─────────────────────────────────────────────
+
+def _extract_backend_error(status: int, body_bytes: bytes) -> str:
+    """
+    バックエンド（OpenAI 互換）のエラーレスポンスを Ollama native の
+    エラー文字列に整形して返す。
+
+    OpenAI 互換バックエンドは以下のような形式を返す:
+      {"error": {"message": "...", "type": "...", "code": "model_not_found"}}
+    Ollama native は単純な文字列を期待する:
+      {"error": "model 'xxx' not found, try pulling it first"}
+
+    変換ルール:
+      1. JSON パースできない場合 → バイト列をそのまま文字列化
+      2. error がすでに str → そのまま使用
+      3. error が dict → message フィールドを抽出。code == model_not_found なら
+         Ollama 互換メッセージに整形
+      4. message フィールドが最上位にある場合 → それを使用
+      5. 上記以外 → body 全体を文字列化（フォールバック）
+    """
+    try:
+        data = json.loads(body_bytes)
+    except (json.JSONDecodeError, ValueError):
+        return body_bytes.decode(errors="replace")
+
+    err = data.get("error")
+
+    # パターン 1: error がすでに文字列（Ollama 自身や一部バックエンド）
+    if isinstance(err, str):
+        return err
+
+    # パターン 2: error が OpenAI 形式の dict
+    if isinstance(err, dict):
+        code = err.get("code", "")
+        message = err.get("message", "")
+        # model_not_found は Ollama クライアントが pull 指示を出せるよう専用メッセージに
+        if code == "model_not_found" or status == 404:
+            # モデル名を message から抽出できる場合は埋め込む
+            # 例: "The model `gpt-5` does not exist..."
+            m = re.search(r'[`\'"]([^`\'"]+)[`\'"]', message)
+            model_name = m.group(1) if m else "unknown"
+            return f"model '{model_name}' not found, try pulling it first"
+        if message:
+            # type があれば補足情報として付与
+            err_type = err.get("type", "")
+            if err_type and err_type != "invalid_request_error":
+                return f"{message} (type: {err_type})"
+            return message
+        # message なし → dict 全体を文字列化
+        return json.dumps(err)
+
+    # パターン 3: 最上位に message フィールド
+    if isinstance(data.get("message"), str):
+        return data["message"]
+
+    # フォールバック: body 全体を文字列化
+    return body_bytes.decode(errors="replace")
+
 
 def _backend_request(method: str, path: str, body: dict | None = None) -> tuple[int, bytes]:
     """バックエンドへ HTTP リクエストを送り (status, body_bytes) を返す。コネクションはプール経由で再利用。"""
@@ -354,9 +412,12 @@ def _openai_response_to_ollama(openai_resp: dict) -> dict:
         message["tool_calls"] = tcs
 
     usage = openai_resp.get("usage", {})
+    raw_finish = (openai_resp.get("choices") or [{}])[0].get("finish_reason") or "stop"
+    finish_reason = raw_finish if raw_finish in ("stop", "tool_calls", "length") else "stop"
     return {
         "message":           message,
         "done":              True,
+        "done_reason":       finish_reason,
         "prompt_eval_count": usage.get("prompt_tokens", 0),
         "eval_count":        usage.get("completion_tokens", 0),
     }
@@ -416,6 +477,8 @@ class _ToolCallMerger:
             self._tc_acc[idx]["arguments"] += fn.get("arguments", "")
 
         if finish is not None:
+            # finish_reason → Ollama done_reason に正規化
+            done_reason = finish if finish in ("stop", "tool_calls", "length") else "stop"
             # 蓄積済み tool_calls を emit
             out = []
             if self._tc_acc:
@@ -438,15 +501,13 @@ class _ToolCallMerger:
                 line = json.dumps({"message": msg, "done": False}) + "\n"
                 out.append(line.encode())
             # done sentinel
-            usage_acc = {}
             usage = chunk_data.get("usage") or {}
-            usage_acc["prompt"]     = usage.get("prompt_tokens", 0)
-            usage_acc["completion"] = usage.get("completion_tokens", 0)
             done_line = json.dumps({
                 "message":           {"role": "assistant", "content": ""},
                 "done":              True,
-                "prompt_eval_count": usage_acc["prompt"],
-                "eval_count":        usage_acc["completion"],
+                "done_reason":       done_reason,
+                "prompt_eval_count": usage.get("prompt_tokens", 0),
+                "eval_count":        usage.get("completion_tokens", 0),
             }) + "\n"
             out.append(done_line.encode())
             return out
@@ -494,7 +555,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _handle_tags(self):
         status, body = _backend_request("GET", "/models")
         if status != 200:
-            self._send_json(status, {"error": body.decode(errors="replace")})
+            self._send_json(status, {"error": _extract_backend_error(status, body)})
             return
         data = json.loads(body)
         models = [
@@ -543,7 +604,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         if resp.status != 200:
             body = resp.read()
             conn.close()
-            self._send_json(resp.status, {"error": body.decode(errors="replace")})
+            self._send_json(resp.status, {"error": _extract_backend_error(resp.status, body)})
             return
 
         self.send_response(200)
@@ -583,10 +644,13 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                         payload = line
 
                     if payload == "[DONE]":
+                        # merger が done_reason 付きの done sentinel を既に出力済みのはず。
+                        # merger が何も出さなかった場合のフォールバックとして送る。
                         if not sent_done:
                             done_line = json.dumps({
                                 "message":           {"role": "assistant", "content": ""},
                                 "done":              True,
+                                "done_reason":       "stop",
                                 "prompt_eval_count": 0,
                                 "eval_count":        0,
                             }) + "\n"
@@ -641,7 +705,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             conn.close()
 
         if status != 200:
-            self._send_json(status, {"error": body.decode(errors="replace")})
+            self._send_json(status, {"error": _extract_backend_error(status, body)})
             return
 
         openai_resp = json.loads(body)
@@ -701,7 +765,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         openai_body = {"model": body["model"], "input": body.get("input", "")}
         status, resp_bytes = _backend_request("POST", "/embeddings", openai_body)
         if status != 200:
-            self._send_json(status, {"error": resp_bytes.decode(errors="replace")})
+            self._send_json(status, {"error": _extract_backend_error(status, resp_bytes)})
             return
         data = json.loads(resp_bytes)
         embeddings = [item["embedding"] for item in data.get("data", [])]
@@ -715,7 +779,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         openai_body = {"model": body["model"], "input": input_text}
         status, resp_bytes = _backend_request("POST", "/embeddings", openai_body)
         if status != 200:
-            self._send_json(status, {"error": resp_bytes.decode(errors="replace")})
+            self._send_json(status, {"error": _extract_backend_error(status, resp_bytes)})
             return
         data = json.loads(resp_bytes)
         items = data.get("data", [])

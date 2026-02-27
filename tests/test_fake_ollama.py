@@ -37,6 +37,87 @@ _SPEC.loader.exec_module(fo)
 
 
 # ═══════════════════════════════════════════════════════════════
+# 0. エラー整形 (_extract_backend_error)
+# ═══════════════════════════════════════════════════════════════
+
+class TestExtractBackendError:
+    """_extract_backend_error() — OpenAI 互換エラー → Ollama native エラー文字列変換"""
+
+    def test_string_error_passthrough(self):
+        """error が文字列の場合はそのまま返す"""
+        body = json.dumps({"error": "something went wrong"}).encode()
+        assert fo._extract_backend_error(500, body) == "something went wrong"
+
+    def test_openai_dict_error_message_extracted(self):
+        """OpenAI 形式の dict error から message を抽出する"""
+        body = json.dumps({
+            "error": {
+                "message": "Invalid API key.",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key",
+            }
+        }).encode()
+        result = fo._extract_backend_error(401, body)
+        assert result == "Invalid API key."
+
+    def test_openai_non_standard_type_included(self):
+        """invalid_request_error 以外の type は補足として付与される"""
+        body = json.dumps({
+            "error": {
+                "message": "Rate limit exceeded.",
+                "type": "rate_limit_error",
+                "code": None,
+            }
+        }).encode()
+        result = fo._extract_backend_error(429, body)
+        assert "Rate limit exceeded." in result
+        assert "rate_limit_error" in result
+
+    def test_model_not_found_code(self):
+        """code=model_not_found のとき Ollama 互換メッセージに整形する"""
+        body = json.dumps({
+            "error": {
+                "message": "The model `gpt-5` does not exist or you do not have access to it.",
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+            }
+        }).encode()
+        result = fo._extract_backend_error(404, body)
+        assert "gpt-5" in result
+        assert "not found" in result
+        assert "try pulling it first" in result
+
+    def test_404_status_triggers_model_not_found_format(self):
+        """HTTP 404 は code がなくても model not found 形式にフォールバック"""
+        body = json.dumps({
+            "error": {
+                "message": "No such model: 'llama3'",
+                "type": "invalid_request_error",
+                "code": None,
+            }
+        }).encode()
+        result = fo._extract_backend_error(404, body)
+        assert "not found" in result
+        assert "try pulling it first" in result
+
+    def test_top_level_message_field(self):
+        """最上位の message フィールドを使用する（一部バックエンド）"""
+        body = json.dumps({"message": "Service unavailable"}).encode()
+        assert fo._extract_backend_error(503, body) == "Service unavailable"
+
+    def test_non_json_body_decoded_as_string(self):
+        """JSON でないボディはそのまま文字列化する"""
+        body = b"Internal Server Error"
+        assert fo._extract_backend_error(500, body) == "Internal Server Error"
+
+    def test_empty_error_dict_serialized(self):
+        """message なし dict は JSON 文字列にして返す"""
+        body = json.dumps({"error": {"code": "unknown"}}).encode()
+        result = fo._extract_backend_error(500, body)
+        assert "unknown" in result
+
+
+# ═══════════════════════════════════════════════════════════════
 # 1. メッセージ変換 (Ollama native → OpenAI)
 # ═══════════════════════════════════════════════════════════════
 
@@ -193,11 +274,12 @@ class TestOpenaiResponseToOllama:
 
     def test_simple_content(self):
         openai_resp = {
-            "choices": [{"message": {"role": "assistant", "content": "Hello"}}],
+            "choices": [{"message": {"role": "assistant", "content": "Hello"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 5, "completion_tokens": 3},
         }
         out = fo._openai_response_to_ollama(openai_resp)
         assert out["done"] is True
+        assert out["done_reason"] == "stop"
         assert out["message"]["content"] == "Hello"
         assert out["prompt_eval_count"] == 5
         assert out["eval_count"] == 3
@@ -239,11 +321,54 @@ class TestOpenaiResponseToOllama:
 
     def test_missing_usage_defaults_to_zero(self):
         openai_resp = {
-            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
         }
         out = fo._openai_response_to_ollama(openai_resp)
         assert out["prompt_eval_count"] == 0
         assert out["eval_count"] == 0
+
+    def test_finish_reason_tool_calls(self):
+        """finish_reason=tool_calls が done_reason に正しく伝播する"""
+        openai_resp = {
+            "choices": [{
+                "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function",
+                                    "function": {"name": "Bash", "arguments": '{}'}}],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {},
+        }
+        out = fo._openai_response_to_ollama(openai_resp)
+        assert out["done_reason"] == "tool_calls"
+
+    def test_finish_reason_length(self):
+        """finish_reason=length (max_tokens 到達) が done_reason に伝播する"""
+        openai_resp = {
+            "choices": [{"message": {"role": "assistant", "content": "cut"}, "finish_reason": "length"}],
+            "usage": {},
+        }
+        out = fo._openai_response_to_ollama(openai_resp)
+        assert out["done_reason"] == "length"
+
+    def test_finish_reason_unknown_falls_back_to_stop(self):
+        """未知の finish_reason は 'stop' にフォールバックする"""
+        openai_resp = {
+            "choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "content_filter"}],
+            "usage": {},
+        }
+        out = fo._openai_response_to_ollama(openai_resp)
+        assert out["done_reason"] == "stop"
+
+    def test_finish_reason_none_falls_back_to_stop(self):
+        """finish_reason が None / 欠損の場合は 'stop' にフォールバックする"""
+        openai_resp = {
+            "choices": [{"message": {"role": "assistant", "content": "y"}}],
+            "usage": {},
+        }
+        out = fo._openai_response_to_ollama(openai_resp)
+        assert out["done_reason"] == "stop"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -298,6 +423,7 @@ class TestToolCallMerger:
         assert tcs[0]["function"]["arguments"] == {"command": "ls"}
 
         assert done_data["done"] is True
+        assert done_data["done_reason"] == "tool_calls"
 
     def test_multiple_tool_calls(self):
         """複数 tool_calls (index 0, 1)"""
@@ -333,6 +459,25 @@ class TestToolCallMerger:
         assert len(lines) == 1
         data = json.loads(lines[0])
         assert data["done"] is True
+        assert data["done_reason"] == "stop"
+
+    def test_finish_reason_length_propagated(self):
+        """finish_reason=length が done_reason=length として伝播する"""
+        m = self._make_merger()
+        c = {"choices": [{"delta": {}, "finish_reason": "length"}], "usage": {}}
+        lines = m.feed(c)
+        data = json.loads(lines[0])
+        assert data["done_reason"] == "length"
+
+    def test_unknown_finish_reason_falls_back_to_stop(self):
+        """未知の finish_reason は 'stop' にフォールバックする"""
+        m = self._make_merger()
+        c = {"choices": [{"delta": {}, "finish_reason": "content_filter"}], "usage": {}}
+        lines = m.feed(c)
+        data = json.loads(lines[0])
+        assert data["done_reason"] == "stop"
+        data = json.loads(lines[0])
+        assert data["done_reason"] == "stop"
 
     def test_invalid_json_args_fallback(self):
         """壊れた JSON 断片は _raw キーに格納"""
