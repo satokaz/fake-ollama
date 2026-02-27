@@ -22,15 +22,29 @@ Environment Variables:
 Concurrency model / 想定 QPS:
     クライアントは vibe-coder.py のみ。シングルユーザー開発ツール。
 
-    通常時  : 1 concurrent request  (逐次印 LLM 呼び出し)
-    ピーク  : 2–4 concurrent requests (RAG バックグラウンド + フォアグラウンド chat)
-    ハードリミット: _MAX_THREADS = 8  (セマフォ強制; 超過時は即 503 を返す)
+    ── 通常時 ──────────────────────────────────────────────────────────
+    通常時  : 1 concurrent request  (逐次 LLM 呼び出し)
 
-    GIL と仦行性:
+    ── SubAgent / 並列エージェント使用時 ───────────────────────────────
+    vibe-coder.py の MultiAgentCoordinator は最大 4 SubAgent を並列起動する
+    (MAX_PARALLEL = 4)。各 SubAgent は独立した agent loop を持ち、
+    RAG バックグラウンドと chat で最大 2 接続を同時に使う。
+
+    最悪ケース内訳:
+      親エージェント         : 0  (thread.join() で SubAgent 完了待ち = LLM 呼ばない)
+      SubAgent 4 × 各 2 接続 : 8
+      合計上限               : 8 concurrent requests
+
+    ハードリミット: _MAX_THREADS = _POOL_SIZE = 8  (セマフォ強制; 超過時は即 503 を返す)
+
+    この値は最悪ケースに一致するため余裕はない。
+    SubAgent 数を増やす場合は _MAX_THREADS / _POOL_SIZE も追従させること。
+
+    GIL と並行性:
       - ThreadingMixIn + GIL = 真の CPU 並列はないが、I/O 待ち中は GIL が解放されるため
         複数スレッドが実質的に並行動作できる。真の CPU 並列は不要—— LLM 推論はバックエンド側。
       - streaming は 1 リクエスト 1 スレッドを占有し続ける。
-        ピーク 4 ストリーム = 4 スレッド保持 —— ハードリミット内で許容範囲。
+        最悪 8 ストリーム = 8 スレッド保持 —— ハードリミット内で許容範囲。
 
 Performance notes:
     - HTTP server is multi-threaded (ThreadingMixIn, daemon_threads=True)
