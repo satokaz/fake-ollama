@@ -53,6 +53,7 @@ Performance notes:
     - Access log is suppressed when LOG_LEVEL >= WARNING
 """
 
+import errno
 import http.client
 import json
 import logging
@@ -130,9 +131,19 @@ _POOL_SIZE = 8
 # ピーク 4 の 2倍超を許容するが、コネクションプールが上限なのでそれ以上のスレッドはバックエンド接続でブロックするだけで自己破湯になる。
 _MAX_THREADS = _POOL_SIZE
 
-# サーバー殡入前に上限を越えた接続を拒否するセマフォ。
-# 初期値は _MAX_THREADS のみ—— cmd_serve 起動時に客体とその値を共有する。
+# サーバー受入前に上限を越えた接続を拒否するセマフォ。
 _thread_semaphore = threading.Semaphore(_MAX_THREADS)
+
+# クライアント切断を示す errno 集合 (Solaris 互換)。
+# BrokenPipeError / ConnectionResetError は Python の OSError サブクラスだが、
+# Solaris では ECONNABORTED / ENOTCONN が素の OSError で届くことがある。
+_CLIENT_DISCONNECT_ERRNOS: frozenset = frozenset({
+    errno.EPIPE,         # SIGPIPE — 受信側がソケットを閉じた (BrokenPipeError)
+    errno.ECONNRESET,    # TCP RST — 接続が強制リセットされた (ConnectionResetError)
+    errno.ECONNABORTED,  # TCP abort — Solaris で ConnectionResetError の代わりに届く
+    errno.ETIMEDOUT,     # クライアントがタイムアウト
+    errno.ENOTCONN,      # 未接続ソケットへの書き込み (Solaris keepalive 後)
+})
 
 
 class _ConnectionPool:
@@ -666,20 +677,21 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             # SSE はサーバー実装・ネットワーク条件によって 1行が複数パケットに
             # 分割されることがある。HTTPResponse のイテレータ (readline) は
             # チャンク境界を透過的に処理するが、パケット分割には対応できない
-            # 場合があるため、read(n) でバイト列を読み込み、バッファに蓄積して
-            # 自前で \n 分割する。
-            buf = ""
+            # 場合があるため、read(n) でバイト列を読み込み、バイトバッファに
+            # 蓄積して自前で b"\n" 分割する。decode はフレーム（行）単位で
+            # 行うため、マルチバイト文字がチャンク境界を跨いでも文字化けしない。
+            bbuf = b""
             done_received = False
             while not done_received:
                 raw = resp.read(4096)
                 if not raw:
                     break
-                buf += raw.decode(errors="replace")
+                bbuf += raw
 
                 # バッファ内の完全な行をすべて処理する
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    line = line.rstrip("\r").strip()
+                while b"\n" in bbuf:
+                    line_bytes, bbuf = bbuf.split(b"\n", 1)
+                    line = line_bytes.rstrip(b"\r").decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
 
@@ -727,9 +739,14 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                             self.wfile.write(ndjson_bytes)
                             self.wfile.flush()
 
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError as _e:
             # クライアントが途中切断した。バックエンドへのドレインはせず即座にクローズ。
             # ドレインを試みるとバックエンドが送出し続けている間スレッドがブロックする。
+            # Solaris では ECONNABORTED / ENOTCONN が素の OSError で届くため
+            # errno で判定する (BrokenPipeError / ConnectionResetError は
+            # その OSError サブクラスなので _CLIENT_DISCONNECT_ERRNOS に含まれる)。
+            if _e.errno not in _CLIENT_DISCONNECT_ERRNOS:
+                raise
             client_disconnected = True
         finally:
             if client_disconnected:

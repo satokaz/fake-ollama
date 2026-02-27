@@ -1084,7 +1084,146 @@ class TestHTTPRouting:
 
 
 # ═══════════════════════════════════════════════════════════════
-# 8. ペイロード変換 → バックエンドへの forwarding 検証
+# 8. OSError クライアント切断ハンドリング + バイトバッファ SSE (issue #10)
+# ═══════════════════════════════════════════════════════════════
+
+class TestHandleChatStreamOSError:
+    """_handle_chat_stream() OSError クライアント切断ハンドリング (issue #10)
+
+    Solaris では ECONNABORTED / ENOTCONN が素の OSError で届くため、
+    errno フィルタで BrokenPipeError / ConnectionResetError と同等に扱う。
+    """
+
+    def _make_handler(self):
+        """BaseHTTPRequestHandler.__init__ を呼ばずに最小限のインスタンスを作る。"""
+        handler = fo.OllamaProxyHandler.__new__(fo.OllamaProxyHandler)
+        handler.wfile = mock.MagicMock()
+        handler.send_response = mock.MagicMock()
+        handler.send_header = mock.MagicMock()
+        handler.end_headers = mock.MagicMock()
+        return handler
+
+    def _make_stream_resp(self, sse_bytes):
+        """read(n) ベースの最小 SSE レスポンスモック。"""
+        class _R:
+            status = 200
+            will_close = True
+            def __init__(self, data):
+                self._d = data; self._p = 0
+            def read(self, n=-1):
+                if n < 0:
+                    c = self._d[self._p:]; self._p = len(self._d); return c
+                c = self._d[self._p:self._p + n]; self._p += len(c); return c
+        return _R(sse_bytes)
+
+    def test_client_disconnect_errnos_covers_solaris(self):
+        """_CLIENT_DISCONNECT_ERRNOS は Solaris 固有の errno を含む"""
+        import errno as _e
+        assert _e.EPIPE in fo._CLIENT_DISCONNECT_ERRNOS
+        assert _e.ECONNRESET in fo._CLIENT_DISCONNECT_ERRNOS
+        assert _e.ECONNABORTED in fo._CLIENT_DISCONNECT_ERRNOS
+        assert _e.ENOTCONN in fo._CLIENT_DISCONNECT_ERRNOS
+
+    def test_oserror_epipe_closes_conn(self):
+        """OSError(EPIPE) → client_disconnected=True → conn.close() が呼ばれる"""
+        import errno as _e
+        sse = b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}\n'
+        handler = self._make_handler()
+        handler.wfile.write.side_effect = OSError(_e.EPIPE, "Broken pipe")
+        fake_conn = mock.MagicMock()
+        handler._handle_chat_stream(fake_conn, self._make_stream_resp(sse))
+        fake_conn.close.assert_called_once()
+
+    def test_oserror_econnaborted_closes_conn(self):
+        """OSError(ECONNABORTED) → conn.close() が呼ばれる (Solaris 固有パス)"""
+        import errno as _e
+        sse = b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}\n'
+        handler = self._make_handler()
+        handler.wfile.write.side_effect = OSError(_e.ECONNABORTED, "Connection aborted")
+        fake_conn = mock.MagicMock()
+        handler._handle_chat_stream(fake_conn, self._make_stream_resp(sse))
+        fake_conn.close.assert_called_once()
+
+    def test_oserror_unknown_is_reraised(self):
+        """無関係な OSError (errno 外) は再送出される"""
+        import errno as _e
+        sse = b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}\n'
+        handler = self._make_handler()
+        handler.wfile.write.side_effect = OSError(_e.ENOSPC, "No space left")
+        fake_conn = mock.MagicMock()
+        with pytest.raises(OSError) as exc_info:
+            handler._handle_chat_stream(fake_conn, self._make_stream_resp(sse))
+        assert exc_info.value.errno == _e.ENOSPC
+
+
+class TestHandleChatStreamByteBuffer:
+    """_handle_chat_stream() UTF-8 バイト境界分割安全性 (issue #10)
+
+    SSE の read() チャンク境界がマルチバイト文字の内部に来ても
+    文字化けしないことを検証する。
+    """
+
+    def setup_method(self):
+        self.server, self.port = _start_server()
+
+    def teardown_method(self):
+        self.server.shutdown()
+
+    def test_multibyte_content_split_across_read_chunks(self):
+        """'こんにちは' が read() チャンク境界で UTF-8 途中分割されても文字化けしない"""
+        content = "こんにちは"
+        content_json = json.dumps(content, ensure_ascii=False)  # '"こんにちは"' (literal UTF-8)
+        sse_line = (
+            f'data: {{"choices":[{{"delta":{{"content":{content_json}}},'
+            f'"finish_reason":null}}]}}\n'
+        ).encode("utf-8")
+        done_line = (
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":1,"completion_tokens":1}}\n'
+        )
+        full_data = sse_line + done_line + b"data: [DONE]\n"
+
+        # "こ" (e3 81 93) の内部、2 バイト目の直後で分割
+        # → chunk1 の末尾が e3 81 という不完全 UTF-8 シーケンスになる
+        idx = sse_line.index("こ".encode("utf-8"))
+        split_at = idx + 2  # e3 81 | 93 ...
+        chunk1 = full_data[:split_at]
+        chunk2 = full_data[split_at:]
+        assert chunk1[-2:] == b"\xe3\x81"  # 分割点確認
+
+        class _FakeSplitResp:
+            status = 200
+            will_close = True
+            def __init__(self):
+                self._chunks = [chunk1, chunk2]
+            def read(self, n=-1):
+                if not self._chunks:
+                    return b""
+                raw = self._chunks.pop(0)
+                return raw[:n] if 0 < n < len(raw) else raw
+
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(
+            fo, "_backend_stream", return_value=(_FakeConn(), _FakeSplitResp())
+        ):
+            body = {"model": "gpt-4o", "messages": [], "stream": True}
+            status, raw = _post(self.port, "/api/chat", body)
+
+        assert status == 200
+        ndjson_lines = [ln for ln in raw.decode().splitlines() if ln]
+        parsed = [json.loads(ln) for ln in ndjson_lines]
+        non_done = [p for p in parsed if not p["done"]]
+        assert len(non_done) >= 1
+        content_got = "".join(p["message"].get("content", "") for p in non_done)
+        # 文字化け (\ufffd) がなく正しい文字列が届く
+        assert content_got == content
+        assert "\ufffd" not in content_got
+
+
+# ═══════════════════════════════════════════════════════════════
+# 9. ペイロード変換 → バックエンドへの forwarding 検証
 # ═══════════════════════════════════════════════════════════════
 
 class TestOllamaToOpenAIForwarding:
