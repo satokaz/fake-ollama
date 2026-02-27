@@ -555,22 +555,42 @@ class TestHTTPTags:
 
 class TestHTTPTokenize:
     def setup_method(self):
+        # グローバルフラグをリセットしてテスト間の汚染を防ぐ
+        fo._tokenize_backend_unsupported = False
         self.server, self.port = _start_server()
 
     def teardown_method(self):
         self.server.shutdown()
+        fo._tokenize_backend_unsupported = False
 
-    def test_post_api_tokenize_returns_tokens(self):
-        body = {"model": "gpt-4o", "text": "Hello world!"}
-        status, raw = _post(self.port, "/api/tokenize", body)
+    def test_post_api_tokenize_backend_delegation(self):
+        """バックエンドが /tokenize に対応している場合はその結果を返す"""
+        backend_tokens = [100, 200, 300, 400, 500]
+        with mock.patch.object(fo, "_backend_request",
+                               return_value=(200, json.dumps({"tokens": backend_tokens}).encode())):
+            body = {"model": "gpt-4o", "text": "Hello world!"}
+            status, raw = _post(self.port, "/api/tokenize", body)
+        data = json.loads(raw)
+        assert status == 200
+        assert data["tokens"] == backend_tokens
+
+    def test_post_api_tokenize_fallback_when_backend_returns_404(self):
+        """バックエンドが 404 を返す場合は近似値にフォールバックし警告を出す"""
+        with mock.patch.object(fo, "_backend_request",
+                               return_value=(404, b'{"error":"not found"}')):
+            body = {"model": "gpt-4o", "text": "Hello world!"}
+            status, raw = _post(self.port, "/api/tokenize", body)
         data = json.loads(raw)
         assert status == 200
         assert "tokens" in data
         assert isinstance(data["tokens"], list)
         assert len(data["tokens"]) > 0
+        # フラグが立っていること（以降の呼び出しではバックエンドを試みない）
+        assert fo._tokenize_backend_unsupported is True
 
     def test_post_api_tokenize_length_approximation(self):
-        """len(text) // 4 に近い個数のトークンが返る"""
+        """バックエンド非対応時: len(text) // 4 の近似値が返る"""
+        fo._tokenize_backend_unsupported = True  # フォールバック強制
         text = "a" * 100
         body = {"model": "gpt-4o", "text": text}
         _, raw = _post(self.port, "/api/tokenize", body)
@@ -578,10 +598,21 @@ class TestHTTPTokenize:
         assert len(data["tokens"]) == 25  # 100 // 4
 
     def test_post_api_tokenize_empty_text(self):
+        """空テキストでもリストを返す"""
+        fo._tokenize_backend_unsupported = True  # フォールバック強制
         body = {"model": "gpt-4o", "text": ""}
         _, raw = _post(self.port, "/api/tokenize", body)
         data = json.loads(raw)
         assert isinstance(data["tokens"], list)
+
+    def test_post_api_tokenize_backend_called_only_once_on_failure(self):
+        """バックエンドが非対応と判明した後は再試行しない"""
+        with mock.patch.object(fo, "_backend_request",
+                               return_value=(404, b'{"error":"not found"}')) as m:
+            _post(self.port, "/api/tokenize", {"model": "m", "text": "first"})
+            _post(self.port, "/api/tokenize", {"model": "m", "text": "second"})
+        # 1回目のみバックエンド呼び出し (2回目はフラグ立ちでスキップ)
+        assert m.call_count == 1
 
 
 class TestHTTPPull:
@@ -721,10 +752,20 @@ class TestHTTPChat:
         ]
 
         class _FakeStreamResp:
+            """read(n) ベースのモック。_handle_chat_stream が read(4096) で読む。"""
             status = 200
             will_close = True
-            def __iter__(self): return iter(sse_lines)
-            def read(self): return b""
+            def __init__(self):
+                self._data = b"".join(sse_lines)
+                self._pos = 0
+            def read(self, n=-1):
+                if n == -1 or n is None:
+                    chunk = self._data[self._pos:]
+                    self._pos = len(self._data)
+                else:
+                    chunk = self._data[self._pos:self._pos + n]
+                    self._pos += len(chunk)
+                return chunk
 
         class _FakeConn:
             def close(self): pass
@@ -753,10 +794,20 @@ class TestHTTPChat:
         ]
 
         class _FakeStreamResp:
+            """read(n) ベースのモック。_handle_chat_stream が read(4096) で読む。"""
             status = 200
             will_close = True
-            def __iter__(self): return iter(sse_lines)
-            def read(self): return b""
+            def __init__(self):
+                self._data = b"".join(sse_lines)
+                self._pos = 0
+            def read(self, n=-1):
+                if n == -1 or n is None:
+                    chunk = self._data[self._pos:]
+                    self._pos = len(self._data)
+                else:
+                    chunk = self._data[self._pos:self._pos + n]
+                    self._pos += len(chunk)
+                return chunk
 
         class _FakeConn:
             def close(self): pass

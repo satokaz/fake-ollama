@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import queue
+import select
 import socket
 import sys
 import time
@@ -111,21 +112,18 @@ class _ConnectionPool:
     @staticmethod
     def _is_alive(conn: http.client.HTTPConnection) -> bool:
         """プールから取り出したコネクションがまだ使えるか確認する。
-        非ブロッキング recv + MSG_PEEK で FIN/RST を検出し、
-        ブロックする場合（データなし＝生存）は True を返す。
-        setblocking の復元は finally で保証する。
+        select() でソケットの読み取り可能状態を観察し FIN/RST を検出する。
+        setblocking() を呼ばないためソケット状態を変更せず、
+        将来の async 化やスレッド競合にも安全。
         """
         if conn.sock is None:
             return False
         try:
-            conn.sock.setblocking(False)
-            try:
-                data = conn.sock.recv(1, socket.MSG_PEEK)
-                return data != b""   # b"" = サーバーが FIN を送信済み
-            except BlockingIOError:
-                return True           # ブロック = データなし = まだ生きている
-            finally:
-                conn.sock.setblocking(True)
+            r, _, _ = select.select([conn.sock], [], [], 0)
+            if not r:
+                return True   # 読み取り可能データなし = FIN 未着 = 生存
+            data = conn.sock.recv(1, socket.MSG_PEEK)
+            return data != b""   # b"" = サーバーが FIN を送信済み
         except OSError:
             return False
 
@@ -147,6 +145,9 @@ class _ConnectionPool:
 
 
 _conn_pool = _ConnectionPool()
+
+# バックエンドが /tokenize に対応しているか（None=未確認, False=非対応）
+_tokenize_backend_unsupported: bool = False
 
 # ─────────────────────────────────────────────
 # ヘルパー関数
@@ -553,53 +554,77 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
         merger = _ToolCallMerger()
         sent_done = False
+        client_disconnected = False
 
         try:
-            for raw_line in resp:
-                line = raw_line.decode(errors="replace").strip()
-                if not line:
-                    continue
-                if line.startswith("data:"):
-                    payload = line[5:].strip()
-                else:
-                    payload = line
-
-                if payload == "[DONE]":
-                    if not sent_done:
-                        done_line = json.dumps({
-                            "message":           {"role": "assistant", "content": ""},
-                            "done":              True,
-                            "prompt_eval_count": 0,
-                            "eval_count":        0,
-                        }) + "\n"
-                        self.wfile.write(done_line.encode())
-                        self.wfile.flush()
-                        sent_done = True
+            # SSE はサーバー実装・ネットワーク条件によって 1行が複数パケットに
+            # 分割されることがある。HTTPResponse のイテレータ (readline) は
+            # チャンク境界を透過的に処理するが、パケット分割には対応できない
+            # 場合があるため、read(n) でバイト列を読み込み、バッファに蓄積して
+            # 自前で \n 分割する。
+            buf = ""
+            done_received = False
+            while not done_received:
+                raw = resp.read(4096)
+                if not raw:
                     break
+                buf += raw.decode(errors="replace")
 
-                try:
-                    chunk_data = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
+                # バッファ内の完全な行をすべて処理する
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.rstrip("\r").strip()
+                    if not line:
+                        continue
 
-                for ndjson_line in merger.feed(chunk_data):
-                    self.wfile.write(ndjson_line)
-                    self.wfile.flush()
-                    if b'"done": true' in ndjson_line or b'"done":true' in ndjson_line:
-                        sent_done = True
+                    if line.startswith("data:"):
+                        payload = line[5:].strip()
+                    else:
+                        payload = line
+
+                    if payload == "[DONE]":
+                        if not sent_done:
+                            done_line = json.dumps({
+                                "message":           {"role": "assistant", "content": ""},
+                                "done":              True,
+                                "prompt_eval_count": 0,
+                                "eval_count":        0,
+                            }) + "\n"
+                            self.wfile.write(done_line.encode())
+                            self.wfile.flush()
+                            sent_done = True
+                        done_received = True
+                        break
+
+                    try:
+                        chunk_data = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+
+                    for ndjson_line in merger.feed(chunk_data):
+                        self.wfile.write(ndjson_line)
+                        self.wfile.flush()
+                        if b'"done": true' in ndjson_line or b'"done":true' in ndjson_line:
+                            sent_done = True
 
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            # クライアントが途中切断した。バックエンドへのドレインはせず即座にクローズ。
+            # ドレインを試みるとバックエンドが送出し続けている間スレッドがブロックする。
+            client_disconnected = True
         finally:
-            # レスポンス読了後、コネクションをプールに戻す
-            try:
-                resp.read()  # 残りデータをドレイン
-                if not resp.will_close:
-                    _conn_pool.release(conn)
-                else:
-                    conn.close()
-            except Exception:
+            if client_disconnected:
+                # 途中切断: バックエンド接続は再利用せず即座に閉じる
                 conn.close()
+            else:
+                # 正常完了: 残りデータをドレインしてからプールに戻す
+                try:
+                    resp.read()
+                    if not resp.will_close:
+                        _conn_pool.release(conn)
+                    else:
+                        conn.close()
+                except Exception:
+                    conn.close()
 
     def _handle_chat_nostream(self, conn, resp):
         status = resp.status
@@ -624,8 +649,34 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/tokenize ────────────────────────────────────────────
     def _handle_tokenize(self):
+        global _tokenize_backend_unsupported
         body = self._read_body()
+        model = body.get("model", "")
         text = body.get("text", "")
+
+        if not _tokenize_backend_unsupported:
+            # バックエンドに委譲を試みる。対応していれば正確なトークン数が得られる。
+            status, resp_bytes = _backend_request(
+                "POST", "/tokenize", {"model": model, "text": text}
+            )
+            if status == 200:
+                try:
+                    data = json.loads(resp_bytes)
+                    if "tokens" in data:
+                        self._send_json(200, data)
+                        return
+                except (json.JSONDecodeError, KeyError):
+                    pass
+            # 404 または不正なレスポンス → バックエンドは非対応と確定
+            _tokenize_backend_unsupported = True
+            logger.warning(
+                "Backend does not support /tokenize (status=%d). "
+                "Falling back to len(text)//4 approximation — "
+                "context window estimates will be inaccurate for non-ASCII/code text.",
+                status,
+            )
+
+        # フォールバック: 文字数 ÷ 4 の近似値
         n = max(1, len(text) // 4)
         self._send_json(200, {"tokens": list(range(n))})
 
