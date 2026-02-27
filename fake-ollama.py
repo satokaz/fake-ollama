@@ -766,7 +766,20 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/pull ────────────────────────────────────────────────
     def _handle_pull(self):
-        """no-op: バックエンドにモデルが既にある前提で即座に success を返す。"""
+        """no-op stub: バックエンドにモデルが既にある前提で即座に success を返す。
+
+        TODO: 将来の拡張ポイント
+          1. モデル存在確認: GET /models でバックエンドのモデル一覧を取得し、
+             対象モデルが存在しなければ {"status": "error", "error": "model not found"}
+             を NDJSON で返す。これにより vibe-coder の存在確認コードと矛盾しなくなる。
+          2. バージョン管理: タグ付きモデル (model:tag) のタグを正規化・記録し、
+             GET /api/tags のレスポンスと整合させる。
+          3. エラーハンドリング: バックエンドの 5xx/ネットワーク障害時は
+             {"status": "error", "error": "..."}  を返し、Ollama ネイティブ互換とする。
+        """
+        body_req = self._read_body()
+        model = body_req.get("name", "(unknown)")
+        logger.debug(f"pull {model!r} → no-op stub (backend assumed to have the model)")
         lines = [
             {"status": "pulling manifest"},
             {"status": "success"},
@@ -835,12 +848,30 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             logger.warning(f"Unknown POST endpoint: {path}")
             self._send_json(404, {"error": f"unknown endpoint: {path}"})
 
+    # ── DELETE /api/delete ────────────────────────────────────────────
+    def _handle_delete(self):
+        """no-op stub: モデル削除要求を受け付け、即座に 200 を返す。
+
+        TODO: 将来の拡張ポイント
+          1. モデル存在確認: 削除前に GET /models でモデルの存在を確認し、
+             存在しない場合は 404 {"error": "model not found"} を返す。
+          2. バージョン管理: 削除対象タグを内部モデル台帳から除去し、
+             GET /api/tags のレスポンスと整合させる。
+          3. エラーハンドリング: バックエンド側で削除 API が提供されれば委譲し、
+             エラーを Ollama 互換形式で返す。
+        """
+        body_req = self._read_body()
+        model = body_req.get("name", "(unknown)")
+        logger.debug(f"delete {model!r} → no-op stub")
+        self._send_json(200, {"status": "ok"})
+
     def do_DELETE(self):
         path = self.path.split("?", 1)[0]
         if path == "/api/delete":
-            self._send_json(200, {"status": "ok"})
+            self._handle_delete()
         else:
             self._send_json(404, {"error": f"unknown path: {path}"})
+            logger.warning(f"Unknown DELETE endpoint: {path}")
 
 
 # ─────────────────────────────────────────────
