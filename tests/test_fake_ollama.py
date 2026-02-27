@@ -264,6 +264,18 @@ class TestOllamaPayloadToOpenai:
         out = fo._ollama_payload_to_openai(body)
         assert out["stream"] is True
 
+    def test_stream_options_added_for_streaming(self):
+        """stream=True の場合、stream_options.include_usage が付与される"""
+        body = {"model": "m", "messages": [], "stream": True}
+        out = fo._ollama_payload_to_openai(body)
+        assert out.get("stream_options") == {"include_usage": True}
+
+    def test_stream_options_not_added_for_nostream(self):
+        """stream=False の場合、stream_options は付与しない"""
+        body = {"model": "m", "messages": [], "stream": False}
+        out = fo._ollama_payload_to_openai(body)
+        assert "stream_options" not in out
+
 
 # ═══════════════════════════════════════════════════════════════
 # 3. レスポンス変換 (非ストリーミング)
@@ -927,7 +939,47 @@ class TestHTTPChat:
         assert "He" in contents or "He" in "".join(contents)
 
         done_chunks = [p for p in parsed if p["done"]]
-        assert len(done_chunks) >= 1
+        assert len(done_chunks) == 1
+        # usage が done sentinel に正しくマッピングされていること
+        assert done_chunks[0]["prompt_eval_count"] == 1
+        assert done_chunks[0]["eval_count"] == 2
+
+    def test_post_api_chat_stream_usage_from_trailing_chunk(self):
+        """usage が finish_reason チャンクとは別の後続チャンクで届く場合（OpenAI 本家の挙動）"""
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n',
+            b'data: [DONE]\n',
+        ]
+
+        class _FakeStreamResp:
+            status = 200
+            will_close = True
+            def __init__(self):
+                self._data = b"".join(sse_lines)
+                self._pos = 0
+            def read(self, n=-1):
+                if n == -1 or n is None:
+                    chunk = self._data[self._pos:]; self._pos = len(self._data); return chunk
+                chunk = self._data[self._pos:self._pos + n]; self._pos += len(chunk); return chunk
+
+        class _FakeConn:
+            def close(self): pass
+
+        with mock.patch.object(fo, "_backend_stream", return_value=(_FakeConn(), _FakeStreamResp())):
+            body = {"model": "gpt-4o", "messages": [], "stream": True}
+            status, raw = _post(self.port, "/api/chat", body)
+
+        assert status == 200
+        ndjson_lines = [l for l in raw.decode().splitlines() if l]
+        parsed = [json.loads(l) for l in ndjson_lines]
+
+        done_chunks = [p for p in parsed if p["done"]]
+        assert len(done_chunks) == 1
+        # trailing usage chunk の値が done sentinel に反映されていること
+        assert done_chunks[0]["prompt_eval_count"] == 5
+        assert done_chunks[0]["eval_count"] == 3
 
     def test_post_api_chat_stream_tool_calls(self):
         """ストリーミング: tool_calls 断片マージ → Ollama NDJSON"""
@@ -969,6 +1021,10 @@ class TestHTTPChat:
         tc = tc_lines[0]["message"]["tool_calls"][0]
         assert tc["function"]["name"] == "Bash"
         assert isinstance(tc["function"]["arguments"], dict)
+
+        done_chunks = [p for p in parsed if p["done"]]
+        assert len(done_chunks) == 1
+        assert done_chunks[0]["done_reason"] == "tool_calls"
 
     def test_post_api_chat_stream_backend_error(self):
         """バックエンドが 503 を返した場合はクライアントにも 503 を伝える。"""

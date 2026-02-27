@@ -383,6 +383,11 @@ def _ollama_payload_to_openai(ollama_body: dict) -> dict:
     if ollama_body.get("tools"):
         openai_body["tools"] = ollama_body["tools"]
 
+    # stream_options: usage を取得するために include_usage を要求する
+    # （非対応バックエンドはこのフィールドを無視する）
+    if openai_body.get("stream"):
+        openai_body["stream_options"] = {"include_usage": True}
+
     return openai_body
 
 
@@ -614,8 +619,12 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         merger = _ToolCallMerger()
-        sent_done = False
         client_disconnected = False
+        # OpenAI SSE では usage が finish_reason チャンクとは別の後続チャンクで
+        # 届くことがある（stream_options.include_usage=true 時）。
+        # 全チャンクから usage を収集し、[DONE] 到着時に done sentinel へ反映する。
+        accumulated_usage = {}           # 全 SSE チャンクから収集した usage
+        pending_done_data = None         # done sentinel（[DONE] まで送信を保留）
 
         try:
             # SSE はサーバー実装・ネットワーク条件によって 1行が複数パケットに
@@ -644,19 +653,22 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                         payload = line
 
                     if payload == "[DONE]":
-                        # merger が done_reason 付きの done sentinel を既に出力済みのはず。
-                        # merger が何も出さなかった場合のフォールバックとして送る。
-                        if not sent_done:
-                            done_line = json.dumps({
-                                "message":           {"role": "assistant", "content": ""},
-                                "done":              True,
-                                "done_reason":       "stop",
-                                "prompt_eval_count": 0,
-                                "eval_count":        0,
-                            }) + "\n"
-                            self.wfile.write(done_line.encode())
-                            self.wfile.flush()
-                            sent_done = True
+                        # pending_done_data を accumulated_usage で上書きして送信。
+                        # pending_done_data がない場合は最低限のフォールバックを生成する。
+                        final_done = pending_done_data or {
+                            "message":           {"role": "assistant", "content": ""},
+                            "done":              True,
+                            "done_reason":       "stop",
+                            "prompt_eval_count": 0,
+                            "eval_count":        0,
+                        }
+                        if accumulated_usage:
+                            final_done["prompt_eval_count"] = accumulated_usage.get(
+                                "prompt_tokens", final_done.get("prompt_eval_count", 0))
+                            final_done["eval_count"] = accumulated_usage.get(
+                                "completion_tokens", final_done.get("eval_count", 0))
+                        self.wfile.write((json.dumps(final_done) + "\n").encode())
+                        self.wfile.flush()
                         done_received = True
                         break
 
@@ -665,11 +677,19 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                     except json.JSONDecodeError:
                         continue
 
-                    for ndjson_line in merger.feed(chunk_data):
-                        self.wfile.write(ndjson_line)
-                        self.wfile.flush()
-                        if b'"done": true' in ndjson_line or b'"done":true' in ndjson_line:
-                            sent_done = True
+                    # usage チャンク（finish_reason チャンクとは別に届くことがある）
+                    if chunk_data.get("usage"):
+                        accumulated_usage = chunk_data["usage"]
+
+                    for ndjson_bytes in merger.feed(chunk_data):
+                        obj = json.loads(ndjson_bytes)
+                        if obj.get("done"):
+                            # done sentinel は [DONE] まで送信を保留する
+                            # → [DONE] 直前の usage チャンクで usage を上書きできる
+                            pending_done_data = obj
+                        else:
+                            self.wfile.write(ndjson_bytes)
+                            self.wfile.flush()
 
         except (BrokenPipeError, ConnectionResetError):
             # クライアントが途中切断した。バックエンドへのドレインはせず即座にクローズ。
