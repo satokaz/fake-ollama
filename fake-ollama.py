@@ -785,15 +785,10 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                 # 途中切断: バックエンド接続は再利用せず即座に閉じる
                 conn.close()
             else:
-                # 正常完了: 残りデータをドレインしてからプールに戻す
-                try:
-                    resp.read()
-                    if not resp.will_close:
-                        _conn_pool.release(conn)
-                    else:
-                        conn.close()
-                except Exception:
-                    conn.close()
+                # 正常完了: resp.read() ドレインは chunked terminator 待ちで
+                # 最大 _STREAM_TIMEOUT (120s) ブロックする可能性があるため行わない。
+                # LLM レイテンシに比べ新規 TCP 接続コスト (<1ms) は無視できる。
+                conn.close()
 
     def _handle_chat_nostream(self, conn, resp):
         status = resp.status
