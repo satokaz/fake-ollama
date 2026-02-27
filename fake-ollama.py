@@ -19,6 +19,19 @@ Environment Variables:
     OLLAMA_PORT          Bind port for this server (default: 11434)
     LOG_LEVEL            Logging level (DEBUG/INFO/WARNING/ERROR; default: INFO)
 
+Concurrency model / 想定 QPS:
+    クライアントは vibe-coder.py のみ。シングルユーザー開発ツール。
+
+    通常時  : 1 concurrent request  (逐次印 LLM 呼び出し)
+    ピーク  : 2–4 concurrent requests (RAG バックグラウンド + フォアグラウンド chat)
+    ハードリミット: _MAX_THREADS = 8  (セマフォ強制; 超過時は即 503 を返す)
+
+    GIL と仦行性:
+      - ThreadingMixIn + GIL = 真の CPU 並列はないが、I/O 待ち中は GIL が解放されるため
+        複数スレッドが実質的に並行動作できる。真の CPU 並列は不要—— LLM 推論はバックエンド側。
+      - streaming は 1 リクエスト 1 スレッドを占有し続ける。
+        ピーク 4 ストリーム = 4 スレッド保持 —— ハードリミット内で許容範囲。
+
 Performance notes:
     - HTTP server is multi-threaded (ThreadingMixIn, daemon_threads=True)
     - Backend connections are pooled (_ConnectionPool, up to 8 keep-alive connections)
@@ -35,6 +48,7 @@ import re
 import select
 import socket
 import sys
+import threading
 import time
 import uuid
 import urllib.parse
@@ -97,6 +111,14 @@ _BACKEND_PORT        = _parsed_backend.port or (443 if _parsed_backend.scheme ==
 _BACKEND_HTTP_PREFIX = _parsed_backend.path.rstrip("/")   # e.g., "/v1"
 
 _POOL_SIZE = 8
+
+# スレッド上限 = コネクションプールサイズと揃える。
+# ピーク 4 の 2倍超を許容するが、コネクションプールが上限なのでそれ以上のスレッドはバックエンド接続でブロックするだけで自己破湯になる。
+_MAX_THREADS = _POOL_SIZE
+
+# サーバー殡入前に上限を越えた接続を拒否するセマフォ。
+# 初期値は _MAX_THREADS のみ—— cmd_serve 起動時に客体とその値を共有する。
+_thread_semaphore = threading.Semaphore(_MAX_THREADS)
 
 
 class _ConnectionPool:
@@ -903,7 +925,39 @@ def cmd_serve(log_level: str | None = None):
     logger.info(f"Log level: {logger.level} ({logging.getLevelName(logger.level)})")
 
     class _ThreadedServer(ThreadingMixIn, HTTPServer):
+        """同時接続数を _MAX_THREADS に制限する HTTP サーバー。
+
+        _thread_semaphore を non-blocking で取得し、失敗時はソケットに直接
+        HTTP 503 を書き込んで閉じる。セマフォはスレッド内で必ず解放する。
+        """
         daemon_threads = True
+
+        def process_request(self, request, client_address):
+            if not _thread_semaphore.acquire(blocking=False):
+                logger.warning(
+                    f"同時接続上限 ({_MAX_THREADS}) 超過: {client_address[0]}からの接続を拒否"
+                )
+                _resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 40\r\n"
+                    b"\r\n"
+                    b'{"error":"too many concurrent requests"}'
+                )
+                try:
+                    request.sendall(_resp)
+                except Exception:
+                    pass
+                self.close_request(request)
+                return
+            # セマフォ取得済み。process_request_thread 内で必ず解放する。
+            super().process_request(request, client_address)
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                _thread_semaphore.release()
 
     server = _ThreadedServer((OLLAMA_HOST, OLLAMA_PORT), OllamaProxyHandler)
     try:
