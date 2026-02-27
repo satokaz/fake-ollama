@@ -1155,6 +1155,28 @@ class TestHandleChatStreamOSError:
             handler._handle_chat_stream(fake_conn, self._make_stream_resp(sse))
         assert exc_info.value.errno == _e.ENOSPC
 
+    def test_sse_event_and_id_lines_are_ignored(self):
+        """event: / id: など data: 以外の SSE フィールドは無視される"""
+        sse = (
+            b"event: message\n"
+            b'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}\n'
+            b"id: 1\n"
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]'
+            b',"usage":{"prompt_tokens":1,"completion_tokens":2}}\n'
+            b"data: [DONE]\n"
+        )
+        handler = self._make_handler()
+        fake_conn = mock.MagicMock()
+        handler._handle_chat_stream(fake_conn, self._make_stream_resp(sse))
+        calls = handler.wfile.write.call_args_list
+        written = b"".join(c[0][0] for c in calls)
+        lines = [json.loads(ln) for ln in written.splitlines() if ln]
+        content = "".join(l["message"].get("content", "") for l in lines if not l["done"])
+        done = [l for l in lines if l["done"]]
+        assert content == "hello"
+        assert len(done) == 1
+        assert done[0]["eval_count"] == 2
+
 
 class TestHandleChatStreamByteBuffer:
     """_handle_chat_stream() UTF-8 バイト境界分割安全性 (issue #10)

@@ -695,10 +695,12 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                     if not line:
                         continue
 
-                    if line.startswith("data:"):
-                        payload = line[5:].strip()
-                    else:
-                        payload = line
+                    if not line.startswith("data:"):
+                        # event:, id:, :comment など SSE メタフィールドは無視する。
+                        # Ollama/OpenAI は data: のみ使用するが、将来 event: が追加されても
+                        # ここで明示的にスキップするため壊れない。
+                        continue
+                    payload = line[5:].strip()
 
                     if payload == "[DONE]":
                         # pending_done_data を accumulated_usage で上書きして送信。
