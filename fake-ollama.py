@@ -51,6 +51,16 @@ Performance notes:
     - Backend connections are pooled (_ConnectionPool, up to 8 keep-alive connections)
     - Failed connections are retried once before returning 500
     - Access log is suppressed when LOG_LEVEL >= WARNING
+
+Timeout policy:
+    _CONNECT_TIMEOUT (10s)  — TCP connect + non-streaming reads (model list, tokenize, etc.)
+                              If the backend host is unreachable (firewall drop), threads block at
+                              connect() until timeout. Short connect timeout = fast failure.
+    _STREAM_TIMEOUT  (120s) — per-recv during SSE streaming (set via sock.settimeout after connect).
+                              LLM reasoning / long responses may produce no tokens for tens of
+                              seconds; 120s balances hang-detection vs legitimate slow models.
+    Pool release resets socket timeout to _CONNECT_TIMEOUT so pooled connections are not left
+    in streaming-timeout state for subsequent non-streaming requests.
 """
 
 import errno
@@ -127,6 +137,12 @@ _BACKEND_HTTP_PREFIX = _parsed_backend.path.rstrip("/")   # e.g., "/v1"
 
 _POOL_SIZE = 8
 
+# バックエンド接続タイムアウト
+# connect + 非ストリーミング reads (モデル一覧・tokenize等) は短く失敗を速くする。
+# SSE streaming の per-recv は LLM 推論時間に合わせて長くする。
+_CONNECT_TIMEOUT: int = 10    # TCP connect 失敗検出 (秒)
+_STREAM_TIMEOUT: int  = 120   # SSE per-recv タイムアウト (秒)
+
 # スレッド上限 = コネクションプールサイズと揃える。
 # ピーク 4 の 2倍超を許容するが、コネクションプールが上限なのでそれ以上のスレッドはバックエンド接続でブロックするだけで自己破湯になる。
 _MAX_THREADS = _POOL_SIZE
@@ -154,8 +170,8 @@ class _ConnectionPool:
 
     def _make(self) -> http.client.HTTPConnection:
         if _BACKEND_SCHEME == "https":
-            return http.client.HTTPSConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=300)
-        return http.client.HTTPConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=300)
+            return http.client.HTTPSConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=_CONNECT_TIMEOUT)
+        return http.client.HTTPConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=_CONNECT_TIMEOUT)
 
     @staticmethod
     def _is_alive(conn: http.client.HTTPConnection) -> bool:
@@ -186,6 +202,15 @@ class _ConnectionPool:
             conn.close()
 
     def release(self, conn: http.client.HTTPConnection) -> None:
+        # ソケットタイムアウトを connect 用のデフォルト値に戻す。
+        # SSE streaming 中に _STREAM_TIMEOUT へ延長した接続をプールに戻す際に
+        # 次の非ストリーミングリクエストが長いタイムアウトのまま使われないようにする。
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(_CONNECT_TIMEOUT)
+            except OSError:
+                conn.close()
+                return
         try:
             self._q.put_nowait(conn)
         except queue.Full:
@@ -316,6 +341,11 @@ def _backend_stream(
         try:
             conn.request(method, http_path, body=data, headers=headers)
             resp = conn.getresponse()
+            # TCP 接続確立済み。SSE per-recv タイムアウトを延長する。
+            # connect 時の _CONNECT_TIMEOUT (10s) はここまでに使われたため、
+            # 以降の resp.read(4096) には LLM 推論を許容する _STREAM_TIMEOUT を設定する。
+            if conn.sock is not None:
+                conn.sock.settimeout(_STREAM_TIMEOUT)
             return conn, resp
         except (http.client.HTTPException, OSError) as e:
             conn.close()

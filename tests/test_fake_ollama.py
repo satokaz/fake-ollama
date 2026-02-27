@@ -1245,7 +1245,76 @@ class TestHandleChatStreamByteBuffer:
 
 
 # ═══════════════════════════════════════════════════════════════
-# 9. ペイロード変換 → バックエンドへの forwarding 検証
+# 9a. タイムアウト設定 (issue #12)
+# ═══════════════════════════════════════════════════════════════
+
+class TestConnectionTimeout:
+    """_CONNECT_TIMEOUT / _STREAM_TIMEOUT の設定と適用を検証する。
+
+    - _CONNECT_TIMEOUT (10s): TCP connect + 非ストリーミング reads に使用
+    - _STREAM_TIMEOUT  (120s): SSE streaming の per-recv に使用
+    _backend_stream() は接続後に sock.settimeout(_STREAM_TIMEOUT) を呼び出す。
+    """
+
+    def test_constants_values(self):
+        """_CONNECT_TIMEOUT < _STREAM_TIMEOUT < 300"""
+        assert fo._CONNECT_TIMEOUT == 10
+        assert fo._STREAM_TIMEOUT == 120
+
+    def test_make_uses_connect_timeout(self):
+        """_ConnectionPool._make() が _CONNECT_TIMEOUT を使って接続オブジェクトを生成する"""
+        pool = fo._ConnectionPool()
+        conn = pool._make()
+        assert conn.timeout == fo._CONNECT_TIMEOUT
+
+    def test_backend_stream_extends_timeout_on_sock(self):
+        """_backend_stream() は接続後に conn.sock.settimeout(_STREAM_TIMEOUT) を呼ぶ"""
+        fake_sock = mock.MagicMock()
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = fake_sock
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+
+        with mock.patch.object(fo, "_conn_pool") as mock_pool:
+            mock_pool.acquire.return_value = fake_conn
+            fake_conn.request.return_value = None
+            fake_conn.getresponse.return_value = fake_resp
+
+            conn, resp = fo._backend_stream("POST", "/chat/completions", {"model": "x"})
+
+        fake_sock.settimeout.assert_called_once_with(fo._STREAM_TIMEOUT)
+        assert conn is fake_conn
+        assert resp is fake_resp
+
+    def test_release_resets_timeout_to_connect_timeout(self):
+        """release() は sock.settimeout(_CONNECT_TIMEOUT) を呼んでプールに戻す"""
+        fake_sock = mock.MagicMock()
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = fake_sock
+
+        pool = fo._ConnectionPool(size=8)
+        pool.release(fake_conn)
+
+        fake_sock.settimeout.assert_called_once_with(fo._CONNECT_TIMEOUT)
+        # キューに積まれている
+        assert not pool._q.empty()
+
+    def test_release_closes_if_settimeout_fails(self):
+        """release() で sock.settimeout() が OSError → conn.close() で破棄する"""
+        fake_sock = mock.MagicMock()
+        fake_sock.settimeout.side_effect = OSError("closed")
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = fake_sock
+
+        pool = fo._ConnectionPool(size=8)
+        pool.release(fake_conn)
+
+        fake_conn.close.assert_called_once()
+        assert pool._q.empty()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 9b. ペイロード変換 → バックエンドへの forwarding 検証
 # ═══════════════════════════════════════════════════════════════
 
 class TestOllamaToOpenAIForwarding:
