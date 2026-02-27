@@ -126,7 +126,10 @@ _OLLAMA_HOST_RAW = os.environ.get("OLLAMA_HOST", "localhost")
 OLLAMA_HOST = _OLLAMA_HOST_RAW.removeprefix("https://").removeprefix("http://").split(":")[0]
 OLLAMA_PORT = int(os.environ.get("OLLAMA_PORT", "11434"))
 
-BACKEND_BASE = f"{OPENAI_BASE_URL}/v1"
+# OPENAI_BASE_URL が既に /v1 で終わる場合は付与しない。
+# 例: https://api.openai.com/v1 → そのまま使用 (二重付与防止)
+# 例: http://localhost:4000        → /v1 を付与
+BACKEND_BASE = OPENAI_BASE_URL if OPENAI_BASE_URL.endswith("/v1") else f"{OPENAI_BASE_URL}/v1"
 
 # ─────────────────────────────────────────────
 # バックエンド接続プール

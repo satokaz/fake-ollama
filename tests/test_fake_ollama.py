@@ -1341,6 +1341,44 @@ class TestConnectionTimeout:
             else:
                 os.environ["POOL_SIZE"] = orig
 
+    def _reload_with_base_url(self, url: str):
+        """指定した OPENAI_BASE_URL でモジュールを再ロードして返す。"""
+        import importlib.util, os
+        orig = os.environ.get("OPENAI_BASE_URL")
+        try:
+            os.environ["OPENAI_BASE_URL"] = url
+            spec = importlib.util.spec_from_file_location("fo_burl", fo.__file__)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        finally:
+            if orig is None:
+                os.environ.pop("OPENAI_BASE_URL", None)
+            else:
+                os.environ["OPENAI_BASE_URL"] = orig
+
+    def test_backend_base_without_v1_suffix(self):
+        """OPENAI_BASE_URL に /v1 がない場合は /v1 を付与する (LiteLLM デフォルト)"""
+        mod = self._reload_with_base_url("http://localhost:4000")
+        assert mod.BACKEND_BASE == "http://localhost:4000/v1"
+
+    def test_backend_base_with_v1_suffix_no_double(self):
+        """OPENAI_BASE_URL が /v1 で終わる場合は二重付与しない (OpenAI API 慣習)"""
+        mod = self._reload_with_base_url("https://api.openai.com/v1")
+        assert mod.BACKEND_BASE == "https://api.openai.com/v1"
+
+    def test_backend_base_vllm_url(self):
+        """vLLM / Ollama OpenAI 互換エンドポイントの標準 URL でも二重付与しない"""
+        mod = self._reload_with_base_url("http://192.168.100.169:8000/v1")
+        assert mod.BACKEND_BASE == "http://192.168.100.169:8000/v1"
+
+    def test_backend_base_trailing_slash_stripped(self):
+        """OPENAI_BASE_URL の末尾スラッシュは rstrip 後に判定するため二重付与しない"""
+        # rstrip("/") は上流の OPENAI_BASE_URL 定義で行われるため
+        # https://api.openai.com/v1/ → .rstrip("/") → /v1 で終わる → 付与なし
+        mod = self._reload_with_base_url("https://api.openai.com/v1/")
+        assert mod.BACKEND_BASE == "https://api.openai.com/v1"
+
 
 # ═══════════════════════════════════════════════════════════════
 # 9b. ペイロード変換 → バックエンドへの forwarding 検証
