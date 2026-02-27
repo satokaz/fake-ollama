@@ -25,9 +25,11 @@ Solaris マシン:
   vibe-coder.py ──── Ollama native API ────→ fake-ollama.py
                       (localhost:11434)             │
                                          スレッドプール (ThreadingMixIn)
+                                         セマフォ (_MAX_THREADS = _POOL_SIZE)
                                          コネクションプール (_ConnectionPool)
                                          OPENAI_API_KEY
                                          OPENAI_BASE_URL
+                                         POOL_SIZE (default: 8)
                                                    │
                                                    ↓
                                          OpenAI 互換バックエンド
@@ -57,6 +59,17 @@ fake の pull アニメーションを表示し、`/api/pull` に POST して成
 ### `ollama list`
 
 バックエンドの `GET /v1/models` を呼び出してモデル一覧を表示する。
+
+## 環境変数
+
+| 変数 | デフォルト | 説明 |
+|---|---|---|
+| `OPENAI_API_KEY` | — | バックエンド認証キー (必須) |
+| `OPENAI_BASE_URL` | `http://localhost:4000` | OpenAI 互換バックエンドの URL |
+| `OLLAMA_HOST` | `localhost` | fake-ollama がバインドするホスト |
+| `OLLAMA_PORT` | `11434` | fake-ollama がリッスンするポート |
+| `LOG_LEVEL` | `INFO` | ログ詳細度 (`DEBUG`/`INFO`/`WARNING`/`ERROR`) |
+| `POOL_SIZE` | `8` | バックエンド接続プールサイズ兼スレッド上限 (**単一ノブ**: `_MAX_THREADS` は常にここから派生) |
 
 ## HTTP API エンドポイント
 
@@ -122,17 +135,22 @@ Ollama native:
 OpenAI:
 {
   "model": "gpt-4o",
-  "messages": [...],      ← tool_calls.function.arguments: dict → str
+  "messages": [...],              ← tool_calls.function.arguments: dict → str
+                                  ← images → content[{type:image_url}]
   "stream": true,
-  "max_tokens": 8192,     ← options.num_predict
-  "temperature": 0.7,     ← options.temperature
-  "tools": [...]
+  "max_tokens": 8192,             ← options.num_predict
+  "temperature": 0.7,             ← options.temperature
+  "tools": [...],
+  "stream_options": {"include_usage": true}  ← stream=true のとき追加
 }
 Headers: {"Authorization": "Bearer {OPENAI_API_KEY}"}
 ```
 
-**messages の変換**: `tool_calls[].function.arguments` が Ollama native では dict だが
-OpenAI では文字列 (JSON) のため `json.dumps()` で変換する。
+**messages の変換**:
+- `tool_calls[].function.arguments` が Ollama native では dict だが OpenAI では文字列 (JSON) のため `json.dumps()` で変換する。
+- `images` フィールド (Ollama multipart) は `content` 配列の `image_url` エントリに変換する。
+- `assistant.tool_calls` に `id` が欠けている場合、直後の `tool` メッセージの `tool_call_id` から補完する。
+- `stream_options: {include_usage: true}` を追加することで、バックエンドが SSE の末尾チャンクに usage を含めて返すよう要求する。
 
 #### レスポンス変換 (ストリーミング)
 
@@ -155,33 +173,51 @@ Ollama NDJSON:
 {"message": {"role": "assistant", "content": "Hello"}, "done": false}
 ```
 
-```
-OpenAI SSE chunk (tool call):
-data: {"choices": [{"delta": {"tool_calls": [{"index":0,"function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}}]}}]}
+tool_calls は OpenAI streaming では `arguments` が複数チャンクに分割される。
+`_ToolCallMerger` クラスが全チャンクを `index` 別に蓄積し、`finish_reason` チャンク到着時に
+complete な tool_calls を一括で Ollama NDJSON として emit する。
 
-↓ 変換
+```
+OpenAI SSE chunks (tool call, 複数に分割):
+data: {"choices": [{"delta": {"tool_calls": [{"index":0,"id":"call_abc","function":{"name":"Bash","arguments":""}}]}}]}
+data: {"choices": [{"delta": {"tool_calls": [{"index":0,"function":{"arguments":"{\"command\":\"ls\"}"}}]}}]}
+data: {"choices": [{"finish_reason": "tool_calls"}]}
+
+↓ _ToolCallMerger が蓄積・変換
 
 Ollama NDJSON:
-{"message": {"role": "assistant", "tool_calls": [{"function": {"name": "Bash", "arguments": {"command": "ls"}}}]}, "done": false}
+{"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "call_abc", "type": "function", "function": {"name": "Bash", "arguments": {"command": "ls"}}}]}, "done": false}
 ```
 
-tool_calls の `arguments` は Ollama native では dict のため、OpenAI の文字列を `json.loads()` で変換する。
+tool_calls の `arguments` は OpenAI 文字列を `json.loads()` で dict に戻す。
+`id` / `type` は vibe-coder の履歴管理 (tool_call_id 照合) のため保持する。
+
+**usage 伝播パターン**:
+
+`stream_options.include_usage=true` で OpenAI は `finish_reason` チャンクとは別の後続チャンクで usage を送る。
+`_handle_chat_stream()` は全チャンクから usage を収集し (`accumulated_usage`)、
+`_ToolCallMerger` が emit する done sentinel をバッファ (`pending_done_data`) に保留して
+`[DONE]` 到着後に usage を上書きしてから送信する。
 
 ```
 OpenAI SSE 終端:
+data: {"choices": [{"finish_reason": "stop"}]}   ← done sentinel (usage なし)
+data: {"usage": {"prompt_tokens": 10, "completion_tokens": 5}}  ← usage チャンク
 data: [DONE]
 
 ↓ 変換
 
 Ollama NDJSON 終端:
-{"message": {"role": "assistant", "content": ""}, "done": true, "prompt_eval_count": 0, "eval_count": 0}
+{"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5}
 ```
+
+`done_reason` は `finish_reason` から正規化: `stop` / `tool_calls` / `length` を保持、それ以外は `stop` に倒す。
 
 #### レスポンス変換 (非ストリーミング)
 
 ```
 OpenAI:
-{"choices": [{"message": {"role": "assistant", "content": "Hi", "tool_calls": [...]}}], "usage": {...}}
+{"choices": [{"message": {"role": "assistant", "content": "Hi", "tool_calls": [...]}, "finish_reason": "stop"}], "usage": {...}}
 
 ↓ 変換
 
@@ -189,16 +225,27 @@ Ollama native:
 {
   "message": {"role": "assistant", "content": "Hi", "tool_calls": [...]},
   "done": true,
+  "done_reason": "stop",
   "prompt_eval_count": 10,
   "eval_count": 5
 }
 ```
 
+`tool_calls[].function.arguments` は OpenAI 文字列から dict に `json.loads()` で変換する。
+`id` / `type` フィールドは vibe-coder の tool_call_id 照合のため保持する。
+
 ---
 
 ### `POST /api/tokenize`
 
-**処理**: `len(text) // 4` で近似トークン数を計算し fake tokens 配列を返す
+**処理**: バックエンドの `POST /tokenize` に委譲する。非対応なら `len(text) // 4` で近似。
+
+1. バックエンドに `POST /v1/tokenize` を送信する。
+2. レスポンス `{"tokens": [...]}` が返れば、そのまま vibe-coder に返却する。
+3. **404 またはその他の失敗**の場合: `_tokenize_backend_unsupported = True` にセットし、
+   WARNING を一度だけ出力する。以降の呼び出しではバックエンド委譲をスキップする。
+4. フォールバック: `n = max(1, len(text) // 4)` で `[0, 1, ..., n-1]` を返す。
+   (非 ASCII / コードテキストでは不正確; qwen3 等は UTF-8 文字ベースのため実際のトークン数とずれる)
 
 **リクエスト**:
 ```json
@@ -207,7 +254,7 @@ Ollama native:
 
 **レスポンス**:
 ```json
-{"tokens": [1, 2]}
+{"tokens": [0, 1, 2]}
 ```
 
 ---
@@ -283,23 +330,97 @@ Ollama native:
 
 ## パフォーマンス設計
 
-### マルチスレッド化
+### 並行性モデルと同時接続上限
 
-`ThreadingMixIn` + `daemon_threads = True` により、vibe-coder からの並行リクエストをブロックせずに処理する。
+`ThreadingMixIn` + `daemon_threads = True` により、vibe-coder からの並行リクエストを並行処理する。
+上限を超えた接続は即座に HTTP 503 を返してスレッドを生成しない。
+
+```
+通常時  : 1 concurrent request (逐次 LLM 呼び出し)
+ピーク  : 最大 8 (SubAgent 4 × Chat+RAG 各 2 接続)
+デフォルト上限: _MAX_THREADS = _POOL_SIZE = 8
+```
+
+上限の調整: `POOL_SIZE` 環境変数で変更すると `_POOL_SIZE` と `_MAX_THREADS` が同時に変わる
+(**単一ノブ設計**)。`_MAX_THREADS > _POOL_SIZE` にすると超過スレッドが毎回新規 TCP 接続を
+作成し TIME_WAIT が Solaris で蓄積するため、両者は常に等しくする必要がある。
+
+実装: `_ThreadedServer.process_request()` で `_thread_semaphore.acquire(blocking=False)`。
+拒否時はソケットに直接 HTTP 503 を書き込んで閉じ、スレッドを生成しない。
 
 ### コネクションプール (`_ConnectionPool`)
 
-`http.client.HTTP(S)Connection` を最大 8 本保持するプール。
-`_backend_request` / `_backend_stream` の両方から利用される。
+`http.client.HTTP(S)Connection` を最大 `_POOL_SIZE` 本保持するプール。
+`_backend_request` (非ストリーミング) / `_backend_stream` (SSE) の両方から利用される。
 
-- 必要時にプールに空きがなければ新規コネクションを作成する
-- `resp.will_close == False` の場合はコネクションをプールに返却、それ以外はクローズ
+- プールキューが空の場合は新規コネクションを作成する (`queue.Empty` → `_make()`)
 - 接続失敗時は 1 回リトライ、それでも失敗したら 500 を返す
 - HTTPS バックエンドの場合は `HTTPSConnection` を自動選択
 
+**`_is_alive()`**: プールから取り出したコネクションの生存確認に `select.select([sock], [], [], 0)` を使う。
+`setblocking()` を呼ばずソケット状態を変更しないため、将来の async 化やスレッド競合に安全。
+
+**プール返却ポリシー**:
+- 非ストリーミング (`_backend_request`): `resp.will_close == False` であればプールに返却。
+- ストリーミング (`_handle_chat_stream`): 正常完了・途中切断いずれの場合も `conn.close()`。
+  SSE 終端 (`[DONE]`) 後は chunked terminator が未読のまま残るため `resp.read()` ドレインを
+  行うと最大 `_STREAM_TIMEOUT` (120s) ブロックする可能性がある。
+  LLM レイテンシに比べ新規 TCP 接続コスト (< 1ms) は無視できるため、ドレインは省略する。
+- `release()` 時: `sock.settimeout(_CONNECT_TIMEOUT)` でタイムアウトをリセットして返却。
+  SSE 中に延長した `_STREAM_TIMEOUT` が次の非ストリーミングリクエストに漏れないようにする。
+
+### タイムアウトポリシー
+
+| 定数 | 値 | 適用範囲 |
+|---|---|---|
+| `_CONNECT_TIMEOUT` | 10s | TCP connect + 非ストリーミング reads (モデル一覧・tokenize 等) |
+| `_STREAM_TIMEOUT` | 120s | SSE per-recv (`sock.settimeout`) — LLM 推論中の無音期間を許容 |
+
+`_CONNECT_TIMEOUT = 10s` の根拠: unreachable backend (firewall drop) でスレッドが 10s 以上
+ブロックしないようにする。300s では全スレッドが詰まりうる。
+
+`_STREAM_TIMEOUT = 120s` の根拠: qwen3 / thinking モデルは first token まで 30–90s かかることがある。
+短くすると正当なリクエストがタイムアウトする。
+
+### SSE バイトバッファ
+
+`_handle_chat_stream()` の SSE 読み取りループは `resp.read(4096)` でバイト列を取得し、
+バイトバッファ (`bbuf = b""`) に蓄積して `b"\n"` 単位でフレームを切り出す。
+decode はフレーム（行）単位で行うため、マルチバイト UTF-8 文字が 4096B 境界を
+跨いでも文字化けしない。SSE の `event:` / `id:` / `:comment` は明示的に `continue`
+してスキップする (`data:` のみ処理する)。
+
+### クライアント切断ハンドリング
+
+ストリーミング中のクライアント切断を `OSError.errno` で判定する:
+
+```python
+_CLIENT_DISCONNECT_ERRNOS = frozenset({
+    errno.EPIPE,        # BrokenPipeError (Linux/macOS)
+    errno.ECONNRESET,   # ConnectionResetError
+    errno.ECONNABORTED, # Solaris: ConnectionResetError の代わりに届く
+    errno.ETIMEDOUT,    # クライアントタイムアウト
+    errno.ENOTCONN,     # Solaris keepalive 後の未接続ソケット
+})
+```
+
+上記 errno に合致する `OSError` はクライアント切断として処理し (`client_disconnected = True`)、
+`conn.close()` で即座にバックエンド接続を閉じる。それ以外の `OSError` は再 raise する。
+
+### エラー変換 (`_extract_backend_error`)
+
+バックエンド (OpenAI 互換) のエラーレスポンスを Ollama 互換文字列に変換する。
+
+| バックエンドエラー | Ollama 互換文字列 |
+|---|---|
+| `{"error": {"code": "model_not_found"}}` または HTTP 404 | `"model 'x' not found, try pulling it first"` |
+| `{"error": {"message": "...", "type": "..."}}` | `"message (type: T)"` |
+| `{"error": "string"}` | そのまま |
+| 非 JSON body | バイト列を文字列化 |
+
 ### アクセスログ制御
 
-`LOG_LEVEL=WARNING` 以上でアクセスログを抱制、`INFO`以下では stderr に出力する。
+`LOG_LEVEL=WARNING` 以上でアクセスログを抑制、`INFO` 以下では stderr に出力する。
 
 ---
 
