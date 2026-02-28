@@ -64,6 +64,14 @@ Timeout policy:
                               seconds; 120s balances hang-detection vs legitimate slow models.
     Pool release resets socket timeout to _CONNECT_TIMEOUT so pooled connections are not left
     in streaming-timeout state for subsequent non-streaming requests.
+
+Ollama pass-through mode:
+    OPENAI_BASE_URL が Ollama ネイティブサーバー (例: http://remote:11434) を指している場合、
+    起動時に /api/version プローブを送り自動検出する。Ollama と判定された場合は
+    OpenAI API 形式への変換を行わず、リクエスト/レスポンスをそのままバイト転送する。
+    検出失敗時 (バックエンドが停止中・非 Ollama) は従来の OpenAI 互換変換モードで動作する。
+
+    OPENAI_API_KEY は任意。設定されていれば Authorization ヘッダを付与する (LiteLLM 等向け)。
 """
 
 import errno
@@ -230,6 +238,9 @@ _conn_pool = _ConnectionPool()
 # バックエンドが /tokenize に対応しているか（None=未確認, False=非対応）
 _tokenize_backend_unsupported: bool = False
 
+# バックエンドが Ollama ネイティブかどうか (cmd_serve() 内で検出して設定)
+_is_ollama_backend: bool = False
+
 # ─────────────────────────────────────────────
 # ヘルパー関数
 # ─────────────────────────────────────────────
@@ -363,6 +374,114 @@ def _backend_stream(
             break
 
     raise OSError(f"Backend connection failed: {last_err}") from last_err
+
+
+def _detect_backend_type() -> str:
+    """
+    バックエンドが Ollama ネイティブかどうかを /api/version プローブで判定する。
+
+    - 200 かつ JSON に "version" キーがあれば "ollama" を返す
+    - 接続失敗・非 Ollama レスポンスは "openai" を返す（警告ログ付き）
+
+    _BACKEND_HTTP_PREFIX (=/v1) を使わず直接 /api/version を叩く点に注意。
+    """
+    try:
+        if _BACKEND_SCHEME == "https":
+            conn = http.client.HTTPSConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=_CONNECT_TIMEOUT)
+        else:
+            conn = http.client.HTTPConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=_CONNECT_TIMEOUT)
+        conn.request("GET", "/api/version")
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        if resp.status == 200:
+            try:
+                data = json.loads(body)
+                if "version" in data:
+                    logger.info(f"Backend detected as Ollama (version={data['version']})")
+                    return "ollama"
+            except (json.JSONDecodeError, ValueError):
+                pass
+        logger.info(f"Backend responded but does not appear to be Ollama (status={resp.status})")
+    except OSError as e:
+        logger.warning(f"Backend probe failed ({e}) — assuming OpenAI-compatible mode")
+    return "openai"
+
+
+def _backend_request_raw(
+    method: str, path: str, raw_body: bytes | None = None, *, inference: bool = False
+) -> tuple[int, bytes]:
+    """バックエンドへ HTTP リクエストを送り (status, body_bytes) を返す。raw bytes 版。
+    OpenAI API → Ollama 変換を一切行わず、raw_body をそのまま転送する。
+    inference=True のとき、リクエスト送信後のソケットタイムアウトを _STREAM_TIMEOUT に延長する
+    (LLM 非ストリーミング推論は応答まで時間がかかるため)。"""
+    http_path = _BACKEND_HTTP_PREFIX + path
+    headers: dict = {}
+    if raw_body is not None:
+        headers["Content-Type"] = "application/json"
+    if OPENAI_API_KEY:
+        headers["Authorization"] = f"Bearer {OPENAI_API_KEY}"
+
+    logger.debug(f"Backend raw request: {method} {http_path} inference={inference}")
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn = _conn_pool.acquire()
+        try:
+            conn.request(method, http_path, body=raw_body, headers=headers)
+            # LLM 推論は応答まで数十秒かかる。リクエスト送信後にタイムアウトを延長する。
+            if inference and conn.sock is not None:
+                conn.sock.settimeout(_STREAM_TIMEOUT)
+            resp = conn.getresponse()
+            status = resp.status
+            body_bytes = resp.read()
+            logger.debug(f"Backend raw response: {status} ({len(body_bytes)} bytes)")
+            if not resp.will_close:
+                _conn_pool.release(conn)
+            else:
+                conn.close()
+            return status, body_bytes
+        except (http.client.HTTPException, OSError) as e:
+            conn.close()
+            last_err = e
+            logger.debug(f"Backend raw request attempt {attempt + 1} failed: {e}")
+            if attempt == 0:
+                continue
+            break
+
+    logger.error(f"Backend raw connection failed: {last_err}")
+    return 500, json.dumps({"error": str(last_err)}).encode()
+
+
+def _backend_stream_raw(
+    path: str, raw_body: bytes
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """
+    raw bytes をバックエンドへ POST し (conn, response) を返す。
+    Ollama パススルーモード用。呼び出し元は conn を release() または close() する責任を持つ。
+    """
+    http_path = _BACKEND_HTTP_PREFIX + path
+    headers: dict = {"Content-Type": "application/json"}
+    if OPENAI_API_KEY:
+        headers["Authorization"] = f"Bearer {OPENAI_API_KEY}"
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn = _conn_pool.acquire()
+        try:
+            conn.request("POST", http_path, body=raw_body, headers=headers)
+            resp = conn.getresponse()
+            if conn.sock is not None:
+                conn.sock.settimeout(_STREAM_TIMEOUT)
+            return conn, resp
+        except (http.client.HTTPException, OSError) as e:
+            conn.close()
+            last_err = e
+            if attempt == 0:
+                continue
+            break
+
+    raise OSError(f"Backend raw connection failed: {last_err}") from last_err
 
 
 def _ollama_messages_to_openai(messages: list) -> list:
@@ -637,12 +756,91 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    # ── Ollama パススルーモード共通メソッド ──────────────────────────────
+    def _handle_passthrough_post(self, path: str) -> None:
+        """
+        Ollama バックエンドへ POST リクエストをそのまま転送する（API 変換なし）。
+        stream フィールドを peek してストリーミング/非ストリーミングを判別する。
+        """
+        length = int(self.headers.get("Content-Length", 0))
+        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        # stream フィールドだけ peek（Ollama デフォルト: stream=True）
+        streaming = True
+        try:
+            streaming = json.loads(raw_body).get("stream", True)
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+        logger.debug(f"[passthrough] POST {path} stream={streaming}")
+        if streaming:
+            try:
+                conn, resp = _backend_stream_raw(path, raw_body)
+            except OSError as e:
+                self._send_json(500, {"error": str(e)})
+                return
+            self._handle_passthrough_stream(conn, resp)
+        else:
+            # 非ストリーミング LLM 推論は応答まで時間がかかるため inference=True で延長タイムアウトを使う
+            status, resp_body = _backend_request_raw("POST", path, raw_body, inference=True)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+    def _handle_passthrough_stream(self, conn, resp) -> None:
+        """Ollama NDJSON レスポンスをバイトのままクライアントへパイプする。"""
+        logger.debug(f"[passthrough] streaming response status={resp.status}")
+        if resp.status != 200:
+            body = resp.read()
+            conn.close()
+            # Ollama ネイティブのエラーは {"error": "..."など}の形式が多いのでそのまま迭信する
+            try:
+                err_body = json.loads(body)
+            except (json.JSONDecodeError, ValueError):
+                err_body = {"error": body.decode(errors="replace")}
+            self._send_json(resp.status, err_body)
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        try:
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except OSError as e:
+            if e.errno not in _CLIENT_DISCONNECT_ERRNOS:
+                raise
+        finally:
+            conn.close()
+
+    def _handle_passthrough_get(self, path: str) -> None:
+        """Ollama バックエンドへ GET リクエストをそのまま転送する。"""
+        logger.debug(f"[passthrough] GET {path}")
+        status, resp_body = _backend_request_raw("GET", path)
+        logger.debug(f"[passthrough] GET {path} → status={status}")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
     # ── GET /api/version ──────────────────────────────────────────────
     def _handle_version(self):
         self._send_json(200, {"version": FAKE_VERSION})
 
     # ── GET /api/tags ─────────────────────────────────────────────────
     def _handle_tags(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_get("/api/tags")
+            return
         status, body = _backend_request("GET", "/models")
         if status != 200:
             self._send_json(status, {"error": _extract_backend_error(status, body)})
@@ -661,6 +859,9 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/chat ────────────────────────────────────────────────
     def _handle_chat(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/chat")
+            return
         ollama_body = self._read_body()
         openai_body = _ollama_payload_to_openai(ollama_body)
         streaming   = openai_body.get("stream", True)
@@ -821,6 +1022,9 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/tokenize ────────────────────────────────────────────
     def _handle_tokenize(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/tokenize")
+            return
         global _tokenize_backend_unsupported
         body = self._read_body()
         model = body.get("model", "")
@@ -854,17 +1058,11 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/pull ────────────────────────────────────────────────
     def _handle_pull(self):
-        """no-op stub: バックエンドにモデルが既にある前提で即座に success を返す。
-
-        TODO: 将来の拡張ポイント
-          1. モデル存在確認: GET /models でバックエンドのモデル一覧を取得し、
-             対象モデルが存在しなければ {"status": "error", "error": "model not found"}
-             を NDJSON で返す。これにより vibe-coder の存在確認コードと矛盾しなくなる。
-          2. バージョン管理: タグ付きモデル (model:tag) のタグを正規化・記録し、
-             GET /api/tags のレスポンスと整合させる。
-          3. エラーハンドリング: バックエンドの 5xx/ネットワーク障害時は
-             {"status": "error", "error": "..."}  を返し、Ollama ネイティブ互換とする。
-        """
+        """Ollama モード時はリアルの Ollama /api/pull へパススルーする。
+        OpenAI モード時は no-op stub: バックエンドにモデルが既にある前提で即座に success を返す。"""
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/pull")
+            return
         body_req = self._read_body()
         model = body_req.get("name", "(unknown)")
         logger.debug(f"pull {model!r} → no-op stub (backend assumed to have the model)")
@@ -882,6 +1080,9 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/embed ───────────────────────────────────────────────
     def _handle_embed(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/embed")
+            return
         body = self._read_body()
         openai_body = {"model": body["model"], "input": body.get("input", "")}
         status, resp_bytes = _backend_request("POST", "/embeddings", openai_body)
@@ -894,6 +1095,9 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── POST /api/embeddings ──────────────────────────────────────────
     def _handle_embeddings(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/embeddings")
+            return
         body = self._read_body()
         # prompt (旧 Ollama) → input (OpenAI)
         input_text = body.get("prompt") or body.get("input", "")
@@ -907,6 +1111,62 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         embedding = items[0]["embedding"] if items else []
         self._send_json(200, {"embedding": embedding})
 
+    # ── POST /api/generate ──────────────────────────────────────────
+    def _handle_generate(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/generate")
+            return
+        self._send_json(501, {"error": "not implemented in OpenAI backend mode"})
+
+    # ── POST /api/show ────────────────────────────────────────────────
+    def _handle_show(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/show")
+            return
+        self._send_json(501, {"error": "not implemented in OpenAI backend mode"})
+
+    # ── GET /api/ps ───────────────────────────────────────────────────
+    def _handle_ps(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_get("/api/ps")
+            return
+        self._send_json(501, {"error": "not implemented in OpenAI backend mode"})
+
+    # ── POST /api/push ────────────────────────────────────────────────
+    def _handle_push(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/push")
+            return
+        self._send_json(501, {"error": "not implemented in OpenAI backend mode"})
+
+    # ── POST /api/create ──────────────────────────────────────────────
+    def _handle_create(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/create")
+            return
+        self._send_json(501, {"error": "not implemented in OpenAI backend mode"})
+
+    # ── POST /api/copy ────────────────────────────────────────────────
+    def _handle_copy(self):
+        if _is_ollama_backend:
+            self._handle_passthrough_post("/api/copy")
+            return
+        self._send_json(501, {"error": "not implemented in OpenAI backend mode"})
+
+    # ── DELETE パススルー共通メソッド ─────────────────────────────────
+    def _handle_passthrough_delete(self, path: str) -> None:
+        """Ollama バックエンドへ DELETE リクエストをそのまま転送する。"""
+        logger.debug(f"[passthrough] DELETE {path}")
+        length = int(self.headers.get("Content-Length", 0))
+        raw_body = self.rfile.read(length) if length > 0 else None
+        status, resp_body = _backend_request_raw("DELETE", path, raw_body)
+        logger.debug(f"[passthrough] DELETE {path} → status={status}")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
     # ── ルーティング ──────────────────────────────────────────────────
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -915,6 +1175,8 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             self._handle_version()
         elif path == "/api/tags":
             self._handle_tags()
+        elif path == "/api/ps":
+            self._handle_ps()
         else:
             logger.warning(f"Unknown GET endpoint: {path}")
             self._send_json(404, {"error": f"unknown endpoint: {path}"})
@@ -924,10 +1186,20 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         logger.info(f"POST {path}")
         if path == "/api/chat":
             self._handle_chat()
+        elif path == "/api/generate":
+            self._handle_generate()
         elif path == "/api/tokenize":
             self._handle_tokenize()
         elif path == "/api/pull":
             self._handle_pull()
+        elif path == "/api/push":
+            self._handle_push()
+        elif path == "/api/create":
+            self._handle_create()
+        elif path == "/api/copy":
+            self._handle_copy()
+        elif path == "/api/show":
+            self._handle_show()
         elif path == "/api/embed":
             self._handle_embed()
         elif path == "/api/embeddings":
@@ -938,16 +1210,11 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     # ── DELETE /api/delete ────────────────────────────────────────────
     def _handle_delete(self):
-        """no-op stub: モデル削除要求を受け付け、即座に 200 を返す。
-
-        TODO: 将来の拡張ポイント
-          1. モデル存在確認: 削除前に GET /models でモデルの存在を確認し、
-             存在しない場合は 404 {"error": "model not found"} を返す。
-          2. バージョン管理: 削除対象タグを内部モデル台帳から除去し、
-             GET /api/tags のレスポンスと整合させる。
-          3. エラーハンドリング: バックエンド側で削除 API が提供されれば委譲し、
-             エラーを Ollama 互換形式で返す。
-        """
+        """Ollama モード時はリアルの Ollama /api/delete へパススルーする。
+        OpenAI モード時は no-op stub: 即座に 200 を返す。"""
+        if _is_ollama_backend:
+            self._handle_passthrough_delete("/api/delete")
+            return
         body_req = self._read_body()
         model = body_req.get("name", "(unknown)")
         logger.debug(f"delete {model!r} → no-op stub")
@@ -989,6 +1256,19 @@ def cmd_serve(log_level: str | None = None):
     print(f"[fake-ollama] Backend: {BACKEND_BASE} (key: ...{masked_key})", file=sys.stderr)
     logger.info(f"Starting server on {OLLAMA_HOST}:{OLLAMA_PORT}")
     logger.info(f"Log level: {logger.level} ({logging.getLevelName(logger.level)})")
+
+    # バックエンドタイプを自動検出する。
+    # serve_forever() より前のシングルスレッド起動シーケンスなのでグローバル書き換えは安全。
+    global _is_ollama_backend, _BACKEND_HTTP_PREFIX
+    backend_type = _detect_backend_type()
+    if backend_type == "ollama":
+        _is_ollama_backend = True
+        _BACKEND_HTTP_PREFIX = ""  # /v1 プレフィックス不要——Ollama API は /api/* パスを直接使用
+        print("[fake-ollama] Mode: Ollama pass-through (no API translation)", file=sys.stderr)
+        logger.info("Ollama pass-through mode: requests forwarded without API translation")
+    else:
+        print("[fake-ollama] Mode: OpenAI-compatible translation", file=sys.stderr)
+        logger.info("OpenAI-compatible translation mode")
 
     class _ThreadedServer(ThreadingMixIn, HTTPServer):
         """同時接続数を _MAX_THREADS に制限する HTTP サーバー。

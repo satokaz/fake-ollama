@@ -8,7 +8,9 @@ Solaris 環境では Ollama が動作しないため、`ollama` コマンドの�
 - `vibe-coder.py` は変更ゼロ
 - `ollama serve` / `ollama pull` の CLI インターフェースを再現
 - `/api/chat` 等の Ollama native HTTP API を実装
-- 内部的には OpenAI API 互換バックエンド (port 4000) に変換してプロキシ
+- **2モード**: バックエンドを起動時に自動判定し、OpenAI 互換変換モード or Ollama パススルーモードで動作
+  - **OpenAI 互換変換モード** (デフォルト): Ollama Native API → OpenAI API 変換してプロキシ (LiteLLM 等)
+  - **Ollama パススルーモード**: API 変換なしでバイト転送 (リモート Ollama サーバーへのテキスト転送)
 
 ## アーキテクチャ
 
@@ -31,9 +33,62 @@ Solaris マシン:
                                          OPENAI_BASE_URL
                                          POOL_SIZE (default: 8)
                                                    │
-                                                   ↓
-                                         OpenAI 互換バックエンド
-                                         (例: LM Studio / vLLM / LiteLLM)
+                                   ┌───────────┬───────────┐
+                             [判定] /api/version プローブ
+                                   │「 ollama 」      │「 openai 」
+                                   ▼                 ▼
+                     Ollamaパススルー       OpenAI互換変換
+                     (バイト転送)            (JSON 変換)
+                           │                 │
+                           ▼                 ▼
+              リモート Ollamaサーバー    OpenAI互換バックエンド
+              (http://remote:11434)    (LiteLLM/vLLM/...)
+
+## Ollama パススルーモード
+
+### 概要
+
+`OPENAI_BASE_URL` が Ollama ネイティブサーバー（`/api/version` に `version` キーを含む JSON を返す）を指している場合、起動時に自動検出して Ollama パススルーモードに切り替わる。
+
+- **JSON 変換なし** — リクエスト/レスポンス共にバイトのまま転送
+- **`_BACKEND_HTTP_PREFIX` を `""` にリセット** — `/v1` 接頭辞を付与しない (`/api/chat` → `/api/chat`)
+- `OPENAI_API_KEY` は任意 — 設定されていれば `Authorization: Bearer ...` ヘッダを付与
+
+### `_detect_backend_type()`
+
+`cmd_serve()` 起動時に 1 回だけ呼に出される判定関数。
+
+```
+1. OPENAI_BASE_URL の /api/version に GET リクエスト
+2. レスポンス JSON に "version" キーがあれば "ollama" を返す
+3. 接続失敗 / 非 JSON / 4xx/5xx など → "openai" を返す
+```
+
+返値が `"ollama"` の場合:
+- `_is_ollama_backend = True`
+- `_BACKEND_HTTP_PREFIX = ""`
+
+### パススルーハンドラー
+
+| メソッド | 内容 |
+|---|---|
+| `_handle_passthrough_post(path)` | POST ボディをバイトのまま転送（非ストリーミング） |
+| `_handle_passthrough_stream(path)` | POST ボディを転送し、SSE/NDJSON をストリーミング転送 |
+| `_handle_passthrough_get(path)` | GET をバイトのまま転送 |
+| `_handle_passthrough_delete(path)` | DELETE をバイトのまま転送 |
+
+ストリーミング判定: リクエスト JSON の `stream` フィールドが `true` か否かで分岐。
+
+### `_backend_request_raw(method, path, raw_body, *, inference)`
+
+OpenAI 変換なしのローバイトリクエスト。プールからコネクションを取り出し、タイムアウト設定およびリトライも `_backend_request` と同じポリシー。
+`inference=True` の場合は `_STREAM_TIMEOUT`、`False` は `_CONNECT_TIMEOUT` を適用する。
+
+### `_backend_stream_raw(path, raw_body)`
+
+SSE/NDJSON ストリーミングパススルー・ジェネレーター関数。バックエンドから受け取ったメッセージ比較性返送。クライアント切断ハンドリングは `_handle_chat_stream` と同じポリシー。
+
+---
 
 ## CLI インターフェース
 
@@ -47,14 +102,11 @@ ollama version 0.5.0
 
 ### `ollama serve`
 
-Pure Python の HTTP サーバーを起動し、`OLLAMA_HOST:OLLAMA_PORT` でリッスンする。
-`ThreadingMixIn` によりマルチスレッド化され、複数リクエストを並行処理する。
-`daemon_threads=True` によりサーバーを Ctrl-C で即座に停止できる。
+Pure Python の HTTP サーバーを起動し `OLLAMA_HOST:OLLAMA_PORT` でリッスンする。`ThreadingMixIn` でマルチスレッド化、`daemon_threads=True` で Ctrl-C 即停止。
 
 ### `ollama pull <model>`
 
-fake の pull アニメーションを表示し、`/api/pull` に POST して成功を返す。
-実際のダウンロードは行わない (バックエンドに既にモデルが存在する前提)。
+pull アニメーションを表示して成功を返すだけ。実際のダウンロードはしない (モデルはバックエンド側にある前提)。
 
 ### `ollama list`
 
@@ -75,27 +127,20 @@ fake の pull アニメーションを表示し、`/api/pull` に POST して成
 
 ### `GET /api/version`
 
-**処理**: 固定レスポンスを返す
-
-**レスポンス**:
-```json
-{"version": "0.5.0"}
-```
-
-**用途**: `OllamaClient.detect_tool_streaming()` が semver ≥ 0.5.0 を確認するために呼ぶ。
+固定値 `{"version": "0.5.0"}` を返す。`OllamaClient.detect_tool_streaming()` が semver ≥ 0.5.0 確認のために呼ぶ。
 
 ---
 
 ### `GET /api/tags`
 
-**処理**: バックエンドの `GET /v1/models` を呼び出し、Ollama 形式に変換
+バックエンドの `GET /v1/models` を呼んで Ollama 形式に変換する。`check_connection()`・`Config._query_installed_models()`・`vibe-local.sh`（curl 確認）が使う。
 
-**バックエンドレスポンス (OpenAI)**:
+バックエンド (OpenAI):
 ```json
 {"data": [{"id": "gpt-4o"}, {"id": "gpt-4o-mini"}]}
 ```
 
-**返却 (Ollama)**:
+返却:
 ```json
 {
   "models": [
@@ -105,13 +150,19 @@ fake の pull アニメーションを表示し、`/api/pull` に POST して成
 }
 ```
 
-**用途**: `check_connection()`, `Config._query_installed_models()`, `vibe-local.sh` (curl で確認)
+---
+
+### `GET /api/ps`
+
+**OpenAI 変換モード**: `501 Not Implemented` を返す。
+
+**Ollama パススルーモード**: `/api/ps` を転送する。
 
 ---
 
 ### `POST /api/chat`
 
-**処理**: Ollama native → OpenAI 変換、レスポンスを OpenAI SSE → Ollama NDJSON に変換
+Ollama native リクエストを OpenAI 形式に変換し、レスポンス (OpenAI SSE) を Ollama NDJSON に変換して返す。
 
 #### リクエスト変換 (Ollama native → OpenAI)
 
@@ -236,95 +287,139 @@ Ollama native:
 
 ---
 
+### `POST /api/generate`
+
+**OpenAI 変換モード**: `501 Not Implemented` を返す。
+
+**Ollama パススルーモード**: `stream` フィールドに応じて `_handle_passthrough_stream` / `_handle_passthrough_post` を呼び出す。
+
+---
+
 ### `POST /api/tokenize`
 
-**処理**: バックエンドの `POST /tokenize` に委譲する。非対応なら `len(text) // 4` で近似。
+バックエンドの `POST /v1/tokenize` に投げる。非対応なら `len(text) // 4` で近似する。
 
 1. バックエンドに `POST /v1/tokenize` を送信する。
 2. レスポンス `{"tokens": [...]}` が返れば、そのまま vibe-coder に返却する。
-3. **404 またはその他の失敗**の場合: `_tokenize_backend_unsupported = True` にセットし、
+3. 404 またはエラーの場合: `_tokenize_backend_unsupported = True` をセットし、
    WARNING を一度だけ出力する。以降の呼び出しではバックエンド委譲をスキップする。
 4. フォールバック: `n = max(1, len(text) // 4)` で `[0, 1, ..., n-1]` を返す。
    (非 ASCII / コードテキストでは不正確; qwen3 等は UTF-8 文字ベースのため実際のトークン数とずれる)
 
-**リクエスト**:
+リクエスト:
 ```json
 {"model": "gpt-4o", "text": "Hello world"}
 ```
 
-**レスポンス**:
+レスポンス:
 ```json
 {"tokens": [0, 1, 2]}
 ```
 
 ---
 
+### `POST /api/show`
+
+**OpenAI 変換モード**: `501 Not Implemented` を返す。
+
+**Ollama パススルーモード**: `/api/show` を転送する。
+
+---
+
 ### `POST /api/pull`
 
-**処理**: no-op。即座に success を返す
-
-**レスポンス** (NDJSON):
+**OpenAI 変換モード**: no-op。レスポンス (NDJSON):
 ```
 {"status": "pulling manifest"}
 {"status": "success"}
 ```
 
+**Ollama パススルーモード**: `stream` フィールドに応じて `_handle_passthrough_stream` / `_handle_passthrough_post` を呼び出す。
+
+---
+
+### `POST /api/push`
+
+**OpenAI 変換モード**: `501 Not Implemented` を返す。
+
+**Ollama パススルーモード**: `stream` フィールドに応じて `_handle_passthrough_stream` / `_handle_passthrough_post` を呼び出す。
+
+---
+
+### `POST /api/create`
+
+**OpenAI 変換モード**: `501 Not Implemented` を返す。
+
+**Ollama パススルーモード**: `stream` フィールドに応じて `_handle_passthrough_stream` / `_handle_passthrough_post` を呼び出す。
+
+---
+
+### `POST /api/copy`
+
+**OpenAI 変換モード**: `501 Not Implemented` を返す。
+
+**Ollama パススルーモード**: `/api/copy` を転送する。
+
 ---
 
 ### `POST /api/embed`
 
-**処理**: バックエンドの `POST /v1/embeddings` に変換 (RAG, Ollama ≥ 0.4 用)
+**OpenAI 変換モード**: バックエンドの `POST /v1/embeddings` に変換する (RAG, Ollama ≥ 0.4 用)。
 
-**リクエスト (Ollama)**:
+リクエスト (Ollama):
 ```json
 {"model": "nomic-embed-text", "input": "Hello"}
 ```
 
-**バックエンドリクエスト (OpenAI)**:
+バックエンド (OpenAI):
 ```json
 {"model": "nomic-embed-text", "input": "Hello"}
 ```
 
-**バックエンドレスポンス (OpenAI)**:
+レスポンス (OpenAI):
 ```json
 {"data": [{"embedding": [0.1, 0.2, ...]}]}
 ```
 
-**返却 (Ollama)**:
+返却:
 ```json
 {"embeddings": [[0.1, 0.2, ...]]}
 ```
+
+**Ollama パススルーモード**: `/api/embed` を転送する。
 
 ---
 
 ### `POST /api/embeddings`
 
-**処理**: バックエンドの `POST /v1/embeddings` に変換 (RAG fallback, 旧 Ollama 互換)
+**OpenAI 変換モード**: バックエンドの `POST /v1/embeddings` に変換する (RAG fallback, 旧 Ollama 互換)。
 
-**リクエスト (Ollama)**:
+リクエスト (Ollama):
 ```json
 {"model": "nomic-embed-text", "prompt": "Hello"}
 ```
 
-`prompt` フィールドを `input` に変換してバックエンドに送信。
+`prompt` を `input` に変換してバックエンドに送る。
 
-**返却 (Ollama)**:
+返却:
 ```json
 {"embedding": [0.1, 0.2, ...]}
 ```
+
+**Ollama パススルーモード**: `/api/embeddings` を転送する。
 
 ---
 
 ### `DELETE /api/delete`
 
-**処理**: no-op。モデルの削除リクエストを受け取るが実際には何もしない
+**OpenAI 変換モード**: no-op。削除リクエストを受け付けるが何もしない。
 
-**レスポンス**:
+レスポンス:
 ```json
 {"status": "ok"}
 ```
 
-未知のパスへの DELETE リクエストは 404 を返す。
+**Ollama パススルーモード**: `/api/delete` を転送する。
 
 ---
 

@@ -11,6 +11,7 @@ Unit/integration tests for fake-ollama.py
 
 import importlib
 import importlib.util
+import http.client
 import io
 import json
 import os
@@ -1583,3 +1584,260 @@ class TestE2EBackend:
         assert isinstance(data["embeddings"], list)
         assert len(data["embeddings"]) > 0
         assert isinstance(data["embeddings"][0], list)
+
+
+# ═══════════════════════════════════════════════════════════════
+# 10. Ollama パススルーモード
+# ═══════════════════════════════════════════════════════════════
+
+
+class TestDetectBackendType:
+    """_detect_backend_type() のユニットテスト"""
+
+    def test_ollama_backend_detected(self):
+        """200 + version キーがあれば "ollama" を返す"""
+        fake_body = json.dumps({"version": "0.5.1"}).encode()
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = fake_body
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = fake_resp
+
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            result = fo._detect_backend_type()
+
+        assert result == "ollama"
+
+    def test_openai_backend_no_version_key(self):
+        """200 でも version キーがなければ "openai" を返す"""
+        fake_body = json.dumps({"object": "list", "data": []}).encode()
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = fake_body
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = fake_resp
+
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            result = fo._detect_backend_type()
+
+        assert result == "openai"
+
+    def test_connection_failure_returns_openai(self):
+        """接続失敗 (OSError) ならデフォルトで "openai" を返す"""
+        with mock.patch("http.client.HTTPConnection", side_effect=OSError("refused")):
+            result = fo._detect_backend_type()
+
+        assert result == "openai"
+
+    def test_logs_version_on_success(self, caplog):
+        """Ollama 検出時はバージョンをログに記録する"""
+        import logging
+        fake_body = json.dumps({"version": "0.6.0"}).encode()
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = fake_body
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = fake_resp
+
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            with caplog.at_level(logging.INFO, logger="fake_ollama"):
+                fo._detect_backend_type()
+
+        assert "0.6.0" in caplog.text
+
+
+class TestBackendRequestRaw:
+    """_backend_request_raw() のユニットテスト"""
+
+    def _make_resp(self, status: int, body: bytes, headers: dict | None = None):
+        resp = mock.MagicMock()
+        resp.status = status
+        resp.read.return_value = body
+        resp.getheader = lambda h, d=None: (headers or {}).get(h, d)
+        return resp
+
+    def test_get_returns_status_and_body(self):
+        """GET リクエストが (status, body) タプルを返す"""
+        body = b'{"models":[]}'
+        resp = self._make_resp(200, body)
+        conn = mock.MagicMock()
+        conn.getresponse.return_value = resp
+
+        with mock.patch.object(fo._conn_pool, "acquire", return_value=conn), \
+             mock.patch.object(fo._conn_pool, "release"):
+            status, returned_body = fo._backend_request_raw("GET", "/api/tags")
+
+        assert status == 200
+        assert returned_body == body
+
+    def test_post_sends_raw_bytes(self):
+        """POST の raw_body がそのまま送信される (JSON 変換なし)"""
+        raw = b'{"model":"qwen3:8b","stream":false}'
+        resp = self._make_resp(200, b'{"done":true}')
+        conn = mock.MagicMock()
+        conn.getresponse.return_value = resp
+
+        with mock.patch.object(fo._conn_pool, "acquire", return_value=conn), \
+             mock.patch.object(fo._conn_pool, "release"):
+            fo._backend_request_raw("POST", "/api/chat", raw_body=raw)
+
+        call_args = conn.request.call_args
+        assert call_args.kwargs["body"] == raw
+
+    def test_no_auth_header_when_no_api_key(self):
+        """OPENAI_API_KEY が空なら Authorization ヘッダを付けない"""
+        orig_key = fo.OPENAI_API_KEY
+        try:
+            fo.OPENAI_API_KEY = ""
+            resp = self._make_resp(200, b"{}")
+            conn = mock.MagicMock()
+            conn.getresponse.return_value = resp
+
+            with mock.patch.object(fo._conn_pool, "acquire", return_value=conn), \
+                 mock.patch.object(fo._conn_pool, "release"):
+                fo._backend_request_raw("GET", "/api/tags")
+
+            headers_sent = conn.request.call_args[1].get("headers", {})
+            assert "Authorization" not in headers_sent
+        finally:
+            fo.OPENAI_API_KEY = orig_key
+
+    def test_auth_header_when_api_key_set(self):
+        """OPENAI_API_KEY が設定されていれば Bearer ヘッダを付ける"""
+        orig_key = fo.OPENAI_API_KEY
+        try:
+            fo.OPENAI_API_KEY = "sk-test-1234"
+            resp = self._make_resp(200, b"{}")
+            conn = mock.MagicMock()
+            conn.getresponse.return_value = resp
+
+            with mock.patch.object(fo._conn_pool, "acquire", return_value=conn), \
+                 mock.patch.object(fo._conn_pool, "release"):
+                fo._backend_request_raw("GET", "/api/tags")
+
+            headers_sent = conn.request.call_args[1].get("headers", {})
+            assert headers_sent.get("Authorization") == "Bearer sk-test-1234"
+        finally:
+            fo.OPENAI_API_KEY = orig_key
+
+
+class TestOllamaPassthroughHandlers:
+    """Ollama パススルーモードの HTTP ハンドラ統合テスト"""
+
+    def setup_method(self):
+        self._orig_flag = fo._is_ollama_backend
+        self._orig_prefix = fo._BACKEND_HTTP_PREFIX
+        fo._is_ollama_backend = True
+        fo._BACKEND_HTTP_PREFIX = ""
+        self.server, self.port = _start_server()
+
+    def teardown_method(self):
+        self.server.shutdown()
+        fo._is_ollama_backend = self._orig_flag
+        fo._BACKEND_HTTP_PREFIX = self._orig_prefix
+
+    def _get(self, path: str):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, body
+
+    def _post(self, path: str, payload: dict):
+        data = json.dumps(payload).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", path, body=data,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, body
+
+    def _mock_backend(self, status: int, body: bytes, content_type: str = "application/json"):
+        """バックエンドプールをモックし、指定した応答を返すコネクションを生成する"""
+        backend_resp = mock.MagicMock()
+        backend_resp.status = status
+        # side_effect でストリーミングループを終わらせる (2回目は b"" でEOF)
+        backend_resp.read.side_effect = [body, b""]
+        backend_resp.getheader = lambda h, d=None: {
+            "Content-Type": content_type
+        }.get(h, d)
+        backend_conn = mock.MagicMock()
+        backend_conn.getresponse.return_value = backend_resp
+        return backend_conn
+
+    def test_passthrough_get_tags_returns_backend_body(self):
+        """GET /api/tags — バックエンド応答をそのまま返す"""
+        raw_body = json.dumps({
+            "models": [{"name": "qwen3:8b", "size": 5000000000}]
+        }).encode()
+        backend_conn = self._mock_backend(200, raw_body)
+
+        with mock.patch.object(fo._conn_pool, "acquire", return_value=backend_conn), \
+             mock.patch.object(fo._conn_pool, "release"):
+            status, body = self._get("/api/tags")
+
+        assert status == 200
+        data = json.loads(body)
+        assert data["models"][0]["name"] == "qwen3:8b"
+
+    def test_passthrough_post_chat_no_openai_conversion(self):
+        """POST /api/chat — Ollama ネイティブ NDJSON がそのまま返る (OpenAI 変換なし)"""
+        backend_ndjson = json.dumps({
+            "model": "qwen3:8b",
+            "message": {"role": "assistant", "content": "hello"},
+            "done": True,
+            "eval_count": 2,
+        }).encode() + b"\n"
+        backend_conn = self._mock_backend(200, backend_ndjson, "application/x-ndjson")
+
+        with mock.patch.object(fo._conn_pool, "acquire", return_value=backend_conn), \
+             mock.patch.object(fo._conn_pool, "release"):
+            status, body = self._post("/api/chat", {
+                "model": "qwen3:8b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False,
+            })
+
+        assert status == 200
+        parsed = json.loads(body)
+        assert parsed["done"] is True
+        assert parsed["message"]["content"] == "hello"
+
+    def test_passthrough_pull_forwards_to_real_ollama(self):
+        """POST /api/pull — バックエンドへ転送する (no-op stub ではない)"""
+        backend_body = (
+            json.dumps({"status": "pulling manifest"}).encode() + b"\n" +
+            json.dumps({"status": "success"}).encode() + b"\n"
+        )
+        backend_conn = self._mock_backend(200, backend_body, "application/x-ndjson")
+
+        with mock.patch.object(fo._conn_pool, "acquire", return_value=backend_conn), \
+             mock.patch.object(fo._conn_pool, "release"):
+            status, body = self._post("/api/pull", {"name": "qwen3:8b"})
+
+        assert status == 200
+        lines = [l for l in body.decode().splitlines() if l]
+        last = json.loads(lines[-1])
+        assert last["status"] == "success"
+
+    def test_openai_mode_get_tags_uses_conversion(self):
+        """_is_ollama_backend=False のとき GET /api/tags は OpenAI /v1/models 変換を使う"""
+        fo._is_ollama_backend = False
+        fo._BACKEND_HTTP_PREFIX = "/v1"
+
+        backend_body = json.dumps({
+            "object": "list",
+            "data": [{"id": "qwen3:8b", "object": "model"}]
+        }).encode()
+        backend_conn = self._mock_backend(200, backend_body)
+
+        with mock.patch.object(fo._conn_pool, "acquire", return_value=backend_conn), \
+             mock.patch.object(fo._conn_pool, "release"):
+            status, body = self._get("/api/tags")
+
+        assert status == 200
+        data = json.loads(body)
+        assert "models" in data
+        assert data["models"][0]["name"] == "qwen3:8b"
