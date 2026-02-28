@@ -1,72 +1,95 @@
 # fake-ollama
 
-**Ollama isn't coming to Solaris. This is what you run instead.**
+"A Pure Python Ollama-native compatible API proxy for the Ollama-less."
 
-Pure Python. Zero dependencies. Answers on `localhost:11434` just like the real thing —
-while quietly forwarding everything to an OpenAI-compatible backend behind the scenes.
+**Ollama doesn't run on Solaris**
 
-> **Built with vibe coding** — this project was written using [vibe-local](https://github.com/ochyai/vibe-local) itself,
-> the very tool it was created to support.
+Pure Python. Zero dependencies. Responds on `localhost:11434` just like real Ollama, with automatic backend detection.  
+Auto-switches between OpenAI-compatible conversion mode (LiteLLM, etc.) and Ollama native passthrough mode.
 
----
-
-## Background — why this exists
-
-I wanted to run [vibe-local](https://github.com/ochyai/vibe-local) on my **Solaris 11.4** workstation.
-
-vibe-local is a free, offline AI coding agent that talks to a local LLM through Ollama.
-The problem: **Ollama has no Solaris build** — and probably never will.
-
-My workstation isn't going away, so I had two options:
-
-1. Patch vibe-coder.py to support a second AI backend protocol
-2. Make Solaris *look like* a machine that has Ollama
-
-Option 1 means maintaining a fork that diverges from upstream forever.
-Option 2 means writing a thin shim once and keeping vibe-coder.py untouched.
-
-So I wrote `fake-ollama.py` — a ~900-line, stdlib-only Python script that:
-
-- answers on `localhost:11434` just like real Ollama would
-- accepts the exact same Ollama native HTTP API that vibe-coder.py sends
-- translates every request to the OpenAI API format and forwards it to whatever OpenAI-compatible backend I point it at (in my case, a LiteLLM proxy in front of OCI GenAI)
-
-vibe-coder.py has no idea it isn't talking to real Ollama.
-The translation is transparent, including streaming tool calls across multiple chunks.
-
-This file lives in `solaris-support/` because it was born as a Solaris workaround —
-but there is nothing Solaris-specific in the code itself.
-If you are on any platform where Ollama won't run but Python will, this should work.
+/ **Built with vibe coding**
 
 ---
 
-## How it works
+**Ollama は Solaris で動かない**  
+
+Pure Python。依存ゼロ。`localhost:11434` で本物と同じように応答しながら、バックエンドを自動判定して動作する。  
+OpenAI 互換バックエンド（LiteLLM など）への変換モードと、Ollama ネイティブサーバーへのパススルーモードを自動切り替え  
+
+> **vibe coding で作られました** 
+---
+
+## 背景 — なぜ作ったか
+
+**Solaris 11.4** で [vibe-local](https://github.com/ochyai/vibe-local) を動かしたかった。
+
+vibe-local を見習って、stdlib のみの Python スクリプトとして実装してもらった。
+
+- `localhost:11434` で本物の Ollama のように振る舞う
+- vibe-coder.py が送る Ollama Native API をそのまま受け取る
+- バックエンドを起動時に自動判定し、2 つのモードで動作する:
+  - **OpenAI 互換変換モード**: リクエストを OpenAI API 形式に変換して LiteLLM などへ転送
+  - **Ollama パススルーモード**: バックエンドが Ollama ネイティブサーバーなら変換せずそのまま転送
+
+ストリーミングのツールコール (複数チャンク分割) も含め、変換は(たぶん)完全に透過的。
+
+このファイルは Solaris 上での対応策として生まれたものだけど、コード自体には Solaris 固有の部分はないので、Ollama が動かないが Python が動くプラットフォームであれば、どれでも使えると思う。
+また、Ollama 自体は動くが LLM モデルを配置できない環境や、リモートの Ollama サーバーを使いたい場合にもパススルーモードが役立つ。
+
+---
+
+## 仕組み
+
+クライアントから見ると本物の Ollama そのもの。起動時にバックエンドを自動判定し、**OpenAI 互換変換モード**と **Ollama パススルーモード**を自動で切り替えます。
+
+### OpenAI 互換変換モード（デフォルト）
+
+Ollama Native API を受け取り、OpenAI API 形式に変換してバックエンドへ転送します。LiteLLM など OpenAI 互換バックエンドと組み合わせるときに使います。
 
 ```
-vibe-coder.py ──── Ollama native API ────→ fake-ollama.py (localhost:11434)
-                                                   │
-                                       ThreadingMixIn + _ConnectionPool
-                                       OPENAI_API_KEY / OPENAI_BASE_URL
-                                                   │
-                                                   ▼
-                                       OpenAI-compatible backend
-                                       (LiteLLM / LM Studio / vLLM / …)
+┌─────────────────┐   Ollama native API   ┌──────────────────────────────────┐
+│  vibe-coder.py  │ ─────────────────────▶│  fake-ollama.py  :11434          │
+│    (client)     │                       │  ← Ollama↔OpenAI 変換              │
+└─────────────────┘                       └──────────────┬───────────────────┘
+                                                         │  OpenAI API (/v1/...)
+                                                         ▼
+                                          ┌──────────────────────────────────┐
+                                          │   OpenAI 互換バックエンド           │
+                                          │   (LiteLLM / vLLM / LM Studio)  │
+                                          └──────────────────────────────────┘
 ```
 
-`fake-ollama.py` listens on the same port as real Ollama (`11434`) and translates
-Ollama native API calls into OpenAI API calls on the fly — so `vibe-coder.py`
-requires **zero changes**.
+### Ollama パススルーモード
+
+`OPENAI_BASE_URL` が Ollama そのもの（例: `http://remote-ip:11434`）を指している場合、起動時に `/api/version` プローブで自動検出し、API 変換を一切行わずリクエスト/レスポンスをバイトのまま転送します。
+
+```
+┌─────────────────┐   Ollama native API   ┌──────────────────────────────────┐
+│  vibe-coder.py  │ ─────────────────────▶│  fake-ollama.py  :11434          │
+│    (client)     │                       │  ← バイト転送のみ (変換なし)         │
+└─────────────────┘                       └──────────────┬───────────────────┘
+                                                         │  Ollama native API
+                                                         ▼
+                                          ┌──────────────────────────────────┐
+                                          │   Ollama ネイティブサーバー         │
+                                          │   (例: http://remote:11434)      │
+                                          └──────────────────────────────────┘
+```
 
 ---
 
-## Requirements
+## 要件
 
-- Python 3.9 or later
-- An OpenAI-compatible backend reachable from the machine
+Python と、話しかけられる OpenAI 互換バックエンドさえあれば OK です。
+
+- Python 3.11 以降
+- fake-ollamaから到達可能な OpenAI 互換バックエンド
 
 ---
 
-## Quick start
+## クイックスタート
+
+`OPENAI_API_KEY` と `OPENAI_BASE_URL` を設定してサーバーを起動する (`/v1` は自動的に補完)
 
 ```bash
 export OPENAI_API_KEY=your-api-key
@@ -75,98 +98,88 @@ export OPENAI_BASE_URL=http://your-backend-host:4000
 python3 fake-ollama.py serve
 ```
 
-The server starts on `localhost:11434` by default.
+デフォルトで `localhost:11434` でサーバーが起動する。
 
 ---
 
-## CLI reference
+## CLI リファレンス
+
+サブコマンド形式で操作する。`serve` がメインコマンドで、他は補助的な no-op またはバックエンド問い合わせのみ。
 
 ```
-fake-ollama serve [--debug|--verbose|--quiet]   Start the Ollama-compatible API server
-fake-ollama pull <model>                        No-op (assumes model exists on backend)
-fake-ollama list / ls                           List models from backend
-fake-ollama version / --version                 Print version string
+fake-ollama serve [--debug|--verbose|-v|--quiet|-q]   Ollama 互換 API サーバーを起動
+fake-ollama pull <model>                              no-op（バックエンドにモデルがある前提）
+fake-ollama list / ls                                 バックエンドのモデル一覧を表示
+fake-ollama version / --version / -v                  バージョン文字列を表示
+fake-ollama -h / --help                               ヘルプを表示（パススルーモード時は Ollama 互換形式）
 ```
 
 ---
 
-## Environment variables
+## 環境変数
 
-| Variable | Default | Description |
+すべての環境変数はサーバー起動前に設定する。`OPENAI_API_KEY` と `OPENAI_BASE_URL` が最低限必要な設定。
+
+| 変数 | デフォルト | 説明 |
 |---|---|---|
-| `OPENAI_API_KEY` | *(required)* | Backend API key |
-| `OPENAI_BASE_URL` | `http://localhost:4000` | Full URL of the OpenAI-compatible backend |
-| `OLLAMA_HOST` | `localhost` | Bind address for this server |
-| `OLLAMA_PORT` | `11434` | Bind port for this server |
-| `LOG_LEVEL` | `INFO` | Log verbosity: `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+| `OPENAI_API_KEY` | *(任意)* | バックエンドの API キー。設定されていれば `Authorization` ヘッダを付与（Ollama パススルーモードでは不要） |
+| `OPENAI_BASE_URL` | `http://localhost:4000` | バックエンドの URL。`/v1` で終わらない場合は自動補完 |
+| `OLLAMA_HOST` | `localhost` | このサーバーのバインドホスト名。`http://` プレフィックスとポートは自動除去 |
+| `OLLAMA_PORT` | `11434` | このサーバーのバインドポート |
+| `LOG_LEVEL` | `INFO` | ログ詳細度: `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+| `POOL_SIZE` | `8` | バックエンド接続プールサイズ兼最大同時スレッド数 |
 
 ---
 
-## Supported Ollama API endpoints
+## 実装される Ollama API エンドポイント
 
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/version` | Returns `{"version": "0.5.0"}` |
-| `GET` | `/api/tags` | Lists models from backend `/v1/models` |
-| `POST` | `/api/chat` | Chat completions (streaming + non-streaming, tool calls) |
-| `POST` | `/api/tokenize` | Approximate token count (`len(text) // 4`) |
-| `POST` | `/api/pull` | No-op success response |
-| `POST` | `/api/embed` | Embeddings via backend `/v1/embeddings` (Ollama ≥ 0.4) |
-| `POST` | `/api/embeddings` | Embeddings via backend `/v1/embeddings` (legacy) |
-| `DELETE` | `/api/delete` | Model deletion (no-op; returns `{"status": "ok"}`) |
+Native Ollama API を提供します。**Ollama パススルーモード**ではすべてのエンドポイントがそのまま転送されます。**OpenAI 互換変換モード**では変換を行い、「Not Implemented」と記載のエンドポイントは即座に成功レスポンスを返します。
+
+| メソッド | パス | OpenAI 変換モード | Ollama パススルーモード |
+|---|---|---|---|
+| `GET` | `/api/version` | `{"version": "0.5.0"}` を返す | `/api/version` を転送 |
+| `GET` | `/api/tags` | `/v1/models` 経由でモデル一覧を取得 | `/api/tags` を転送 |
+| `GET` | `/api/ps` | 501 Not Implemented | `/api/ps` を転送 |
+| `POST` | `/api/chat` | Ollama↔OpenAI 変換（ストリーミング・ツールコール対応） | `/api/chat` を転送 |
+| `POST` | `/api/generate` | 501 Not Implemented | `/api/generate` を転送 |
+| `POST` | `/api/tokenize` | `/v1/tokenize` に委譲、非対応時は `len(text) // 4` で近似 | `/api/tokenize` を転送 |
+| `POST` | `/api/show` | 501 Not Implemented | `/api/show` を転送 |
+| `POST` | `/api/pull` | 501 Not Implemented | `/api/pull` を転送 |
+| `POST` | `/api/push` | 501 Not Implemented | `/api/push` を転送 |
+| `POST` | `/api/create` | 501 Not Implemented | `/api/create` を転送 |
+| `POST` | `/api/copy` | 501 Not Implemented | `/api/copy` を転送 |
+| `POST` | `/api/embed` | `/v1/embeddings` 経由でエンベディング取得（Ollama ≥ 0.4） | `/api/embed` を転送 |
+| `POST` | `/api/embeddings` | `/v1/embeddings` 経由でエンベディング取得（旧形式） | `/api/embeddings` を転送 |
+| `DELETE` | `/api/delete` | 501 Not Implemented | `/api/delete` を転送 |
 
 ---
 
-## Running the tests
+## テストの実行
+
+`pytest` を使って手軽にテストできます。バックエンドがなくても E2E テスト以外はすべて実行できるので、気軽に試してみてください。
 
 ```bash
-# From the repository root
-pytest solaris-support/fake-ollama/tests/
+# リポジトリルートから
+pytest tests/
 
-# Skip E2E tests that require a live backend
-pytest solaris-support/fake-ollama/tests/ -k "not e2e"
+# ライブバックエンドが必要な E2E テストをスキップ
+pytest tests/ -k "not e2e"
 ```
 
-58 unit/integration tests, 4 E2E tests (skipped automatically when no backend is reachable).
+ユニットテスト 108 件、E2E テスト 4 件（バックエンド未接続時は自動スキップ）。
 
----
-
-## Integration with vibe-local
-
-When installed via `install.sh` on Solaris, `fake-ollama.py` is copied to
-`~/.local/lib/vibe-local/` and launched automatically by `vibe-local.sh`.
-
-To install manually:
+curl でエンドポイントを手動確認したい場合は `test_api_curl.sh` も使えます:
 
 ```bash
-mkdir -p ~/.local/lib/vibe-local
-cp fake-ollama.py ~/.local/lib/vibe-local/
-
-# Set credentials
-cat >> ~/.config/vibe-local/config <<'EOF'
-OPENAI_API_KEY=sk-your-key
-OPENAI_BASE_URL=http://your-backend-host:4000
-EOF
-```
-
-`vibe-local.sh` manages the process lifecycle — `fake-ollama.py` is automatically
-stopped when `vibe-local` exits (via `trap EXIT INT TERM`).
-
----
-
-## Files
-
-```
-solaris-support/fake-ollama/
-├── README.md               # This file
-├── fake-ollama.py          # Main implementation (~900 lines, stdlib only)
-├── fake-ollama-design.md   # Architecture & design notes (Japanese)
-└── tests/
-    └── test_fake_ollama.py # Test suite (62 unit + 4 E2E tests)
+# fake-ollama serve を起動した状態で実行
+bash tests/test_api_curl.sh               # localhost:11434
+bash tests/test_api_curl.sh 11434 qwen3:8b  # ポート + モデル指定
 ```
 
 ---
+---
 
-## License
+## ライセンス
 
-Same as the parent project — see [LICENSE](../../LICENSE).
+MIT License - 詳細は LICENSE を参照。
+
