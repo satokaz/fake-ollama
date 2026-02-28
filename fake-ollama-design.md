@@ -1,9 +1,10 @@
 # fake-ollama 設計書
 
+> このドキュメントはコーディングエージェントによって自動生成されました。
+
 ## 概要
 
-Solaris 環境では Ollama が動作しないため、`ollama` コマンドのドロップイン置き換えとして
-`fake-ollama.py` を実装する。
+Solaris 環境では Ollama が動作しないため、`ollama` コマンドのドロップイン置き換えとして `fake-ollama.py` を実装する。
 
 - `vibe-coder.py` は変更ゼロ
 - `ollama serve` / `ollama pull` の CLI インターフェースを再現
@@ -16,13 +17,6 @@ Solaris 環境では Ollama が動作しないため、`ollama` コマンドの�
 
 ```
 Solaris マシン:
-
-  install.sh
-    └─ fake-ollama.py を ~/.local/lib/vibe-local/ にコピー
-
-  vibe-local.sh
-    ├─ python3 ~/.local/lib/vibe-local/fake-ollama.py serve  ← 直接起動
-    └─ vibe-coder.py 起動   (OLLAMA_HOST=http://localhost:11434)
 
   vibe-coder.py ──── Ollama native API ────→ fake-ollama.py
                       (localhost:11434)             │
@@ -43,6 +37,7 @@ Solaris マシン:
                            ▼                 ▼
               リモート Ollamaサーバー    OpenAI互換バックエンド
               (http://remote:11434)    (LiteLLM/vLLM/...)
+```
 
 ## Ollama パススルーモード
 
@@ -110,7 +105,17 @@ pull アニメーションを表示して成功を返すだけ。実際のダウ
 
 ### `ollama list`
 
-バックエンドの `GET /v1/models` を呼び出してモデル一覧を表示する。
+実行中の fake-ollama サーバーの `GET /api/tags` を呼び出してモデル一覧を表示する。
+（旧実装はバックエンドに直接問い合わせていたが、現在はローカルサーバー経由に変更済み）
+
+### `ollama -h` / `ollama --help`
+
+`_probe_ollama_version_for_help()` でバックエンドの `/api/version` を 2 秒タイムアウトでプローブし:
+
+- **Ollama バックエンド検出時**: `fake-ollama [passthrough → Ollama X.Y.Z]` ヘッダー付きで実装されていないコマンドを `(Not implemented)` ラベル付きで一覧表示する
+- **OpenAI 互換 / 未起動時**: コンパクトな従来ヘルプを表示する
+
+`_probe_ollama_version_for_help()` は `_detect_backend_type()` より短い 2 秒タイムアウトを使い、`serve` 起動前に呼ばれてもブロックしない。
 
 ## 環境変数
 

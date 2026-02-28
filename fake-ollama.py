@@ -1375,16 +1375,67 @@ def not_implemented(subcmd: str):
 # エントリポイント
 # ─────────────────────────────────────────────
 
+def _probe_ollama_version_for_help(timeout: int = 2) -> str | None:
+    """-h 表示用に Ollama バックエンドのバージョンを素早くプローブする。
+    成功したらバージョン文字列を返す。バックエンドが未起動または Ollama でなければ None。
+    _detect_backend_type() より短いタイムアウトを使用し、ブロックしないようにする。"""
+    try:
+        if _BACKEND_SCHEME == "https":
+            conn = http.client.HTTPSConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(_BACKEND_HOST, _BACKEND_PORT, timeout=timeout)
+        conn.request("GET", "/api/version")
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        if resp.status == 200:
+            data = json.loads(body)
+            if "version" in data:
+                return str(data["version"])
+    except Exception:
+        pass
+    return None
+
+
 def main():
     args = sys.argv[1:]
 
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: ollama <command>")
-        print("Commands:")
-        print("  serve [--debug|--verbose|--quiet]  Start Ollama-compatible API server")
-        print("  pull <model>                       Pull a model (no-op)")
-        print("  list, ls                           List available models")
-        print("  version, --version, -v             Show version")
+        ollama_version = _probe_ollama_version_for_help()
+        if ollama_version is not None:
+            # パススルーモード検出――本物 Ollama に近いヘルプを表示
+            print(f"fake-ollama [passthrough \u2192 Ollama {ollama_version}]")
+            print("Large language model runner")
+            print()
+            print("Usage:")
+            print("  ollama [flags]")
+            print("  ollama [command]")
+            print()
+            print("Available Commands:")
+            print("  serve       Start Ollama")
+            print("  create      Create a model                    (Not implemented)")
+            print("  show        Show information for a model      (Not implemented)")
+            print("  run         Run a model                       (Not implemented)")
+            print("  stop        Stop a running model              (Not implemented)")
+            print("  pull        Pull a model from a registry")
+            print("  push        Push a model to a registry        (Not implemented)")
+            print("  list        List models")
+            print("  ps          List running models               (Not implemented)")
+            print("  cp          Copy a model                      (Not implemented)")
+            print("  rm          Remove a model                    (Not implemented)")
+            print("  help        Help about any command            (Not implemented)")
+            print()
+            print("Flags:")
+            print("  -h, --help      help for ollama")
+            print("  -v, --version   Show version information")
+        else:
+            # OpenAI 互換モードまたはバックエンド未起動
+            print("Usage: ollama <command>")
+            print("Commands:")
+            print("  serve [--debug|--verbose|--quiet]  Start Ollama-compatible API server")
+            print("  pull <model>                       Pull a model (no-op)")
+            print("  list, ls                           List available models")
+            print("  version, --version, -v             Show version")
         sys.exit(0)
 
     cmd = args[0]
